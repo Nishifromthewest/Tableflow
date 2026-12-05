@@ -31,7 +31,51 @@ export function openTenant({ id, dir, configFile, log = console }) {
   const SNAP = path.join(dir, 'snapshot.json');
   const LOG = path.join(dir, 'events.jsonl');
   const PRINT_LOG = path.join(dir, 'print-log.txt');
-  const t = { id, dir, config, clients: new Set(), seq: 0, state: null, seen: new Set(), sinceSnap: 0 };
+  const t = { id, dir, config, publicConfig: C.publicConfig(config), clients: new Set(), seq: 0, state: null, seen: new Set(), sinceSnap: 0 };
+
+  // ---- staff PIN check and sessions (TF-01, TF-02) ----
+  // PINs never leave the server. A tablet sends the PIN once, gets a session token for that person,
+  // and attaches it to the events that need a verified person (see C.sessionNeeded).
+  const SESS = path.join(dir, 'sessions.json');
+  const SESSION_MS = 24 * 3600e3;
+  const byPin = new Map(); // pinHash -> staff
+  for (const st of config.staff || []) byPin.set(st.pinHash || C.pinHash(config, st.pin), st);
+  const sessions = new Map(Object.entries(readJson(SESS, {}))); // sha256(token) -> {staff, exp}
+  const fails = new Map(); // ip -> {n, until}
+  const saveSessions = () => { const now = Date.now(); for (const [k, v] of sessions) if (v.exp < now) sessions.delete(k); fs.writeFileSync(SESS, JSON.stringify(Object.fromEntries(sessions))); };
+  t.login = (pin, ip, now = Date.now()) => {
+    const f = fails.get(ip) || { n: 0, until: 0 };
+    if (f.until > now) return { error: 'Too many wrong PINs. Wait a few minutes.', code: 429 };
+    const st = typeof pin === 'string' && /^\d{4,8}$/.test(pin) ? byPin.get(C.pinHash(config, pin)) : null;
+    if (!st) {
+      f.n++; if (f.n >= 5) { f.until = now + 5 * 60e3; f.n = 0; }
+      fails.set(ip, f);
+      return { error: 'Wrong PIN', code: 401 };
+    }
+    fails.delete(ip);
+    const token = crypto.randomBytes(24).toString('base64url');
+    sessions.set(hashKey(token), { staff: st.id, exp: now + SESSION_MS });
+    saveSessions();
+    return { token, staff: { id: st.id, name: st.name, role: st.role }, expiresAt: new Date(now + SESSION_MS).toISOString() };
+  };
+  t.logout = (token) => { if (sessions.delete(hashKey(token))) saveSessions(); };
+  const sessionStaff = (token, now = Date.now()) => {
+    if (typeof token !== 'string' || token.length > 100) return null;
+    const x = sessions.get(hashKey(token));
+    return x && x.exp > now ? x.staff : null;
+  };
+  const roleOf = (id) => (config.staff || []).find((x) => x.id === id)?.role;
+  const isMgr = (id) => ['manager', 'admin'].includes(roleOf(id));
+  // null when the event may go in, else the reason it may not.
+  t.checkSession = (e) => {
+    const need = C.sessionNeeded(config, t.state, e);
+    if (!need) return null;
+    const staffOk = sessionStaff(e.auth?.staff) === e.staff;
+    const apprOk = e.approvedBy != null && sessionStaff(e.auth?.approver) === e.approvedBy;
+    if (need === 'staff' && (staffOk || (apprOk && isMgr(e.approvedBy)))) return null;
+    if (need === 'manager' && ((staffOk && isMgr(e.staff)) || (apprOk && isMgr(e.approvedBy)))) return null;
+    return need === 'manager' ? 'Needs a manager PIN checked by the server: connect and try again' : 'Needs a PIN checked by the server: sign in again';
+  };
 
   // Load: snapshot, then replay the log after it.
   const snap = readJson(SNAP, null);
@@ -104,13 +148,16 @@ export function openTenant({ id, dir, configFile, log = console }) {
       if (bad) { rejected.push({ id: typeof e?.id === 'string' ? e.id.slice(0, 80) : null, msg: bad }); continue; }
       if (e.loc != null && e.loc !== id) { rejected.push({ id: e.id, msg: 'Event belongs to another location' }); continue; }
       if (t.seen.has(e.id)) continue; // already have it (client retry)
+      const noSession = t.checkSession(e);
+      if (noSession) { rejected.push({ id: e.id, type: e.type, msg: noSession }); continue; }
       const before = t.state;
-      const rec = { ...e, loc: id, seq: ++t.seq, receivedAt: new Date().toISOString() };
+      const { auth, ...clean } = e; // session tokens are never stored or broadcast
+      const rec = { ...clean, loc: id, seq: ++t.seq, receivedAt: new Date().toISOString() };
       t.state = C.apply(config, t.state, rec);
       t.seen.add(e.id);
       fs.appendFileSync(LOG, JSON.stringify(rec) + '\n');
       const err = t.state.errors?.at(-1);
-      if (t.state === before || (err && err.id === e.id && before.errors?.at(-1) !== err)) rejected.push({ id: e.id, msg: err?.msg || 'Rejected' });
+      if (t.state === before || (err && err.id === e.id && before.errors?.at(-1) !== err)) rejected.push({ id: e.id, type: e.type, msg: err?.msg || 'Rejected' });
       accepted.push(rec);
       t.sinceSnap++;
       sideEffects(before, t.state, rec).catch((x) => log.error(`${id}: print error:`, x.message));
@@ -127,7 +174,7 @@ export function openTenant({ id, dir, configFile, log = console }) {
 }
 
 // ---------- all restaurants ----------
-export function loadTenants({ dataDir, appDir = path.join(ROOT, 'app'), singleKey = '', log = console }) {
+export function loadTenants({ dataDir, appDir = path.join(ROOT, 'app'), singleKey = '', allowOpen = false, log = console }) {
   fs.mkdirSync(dataDir, { recursive: true });
   const listFile = path.join(dataDir, 'tenants.json');
   const tenants = new Map(); // id -> tenant
@@ -148,6 +195,8 @@ export function loadTenants({ dataDir, appDir = path.join(ROOT, 'app'), singleKe
     }
     return { mode: 'multi', tenants, keys };
   }
+  if (!singleKey && !allowOpen) throw new Error('Set TF_KEY (a long random key for this restaurant\'s tablets), or TF_ALLOW_OPEN=1 for a test on your own computer only.');
+  if (singleKey && singleKey.length < 12) throw new Error('TF_KEY is too short: use at least 12 characters.');
   const own = path.join(dataDir, 'config.json');
   const t = openTenant({ id: 'default', dir: dataDir, configFile: fs.existsSync(own) ? own : path.join(appDir, 'data', 'config.json'), log });
   tenants.set('default', t);
@@ -176,8 +225,8 @@ const readBody = (req, limit = 2e6) => new Promise((resolve, reject) => {
   req.on('error', reject);
 });
 
-export function createApp({ dataDir, appDir = path.join(ROOT, 'app'), singleKey = '', log = console } = {}) {
-  const reg = loadTenants({ dataDir, appDir, singleKey, log });
+export function createApp({ dataDir, appDir = path.join(ROOT, 'app'), singleKey = '', allowOpen = false, log = console, maxStreams = 50 } = {}) {
+  const reg = loadTenants({ dataDir, appDir, singleKey, allowOpen, log });
   const APP = path.resolve(appDir);
 
   const server = http.createServer(async (req, res) => {
@@ -185,10 +234,22 @@ export function createApp({ dataDir, appDir = path.join(ROOT, 'app'), singleKey 
     try {
       if (url.pathname.startsWith('/api/')) {
         if (url.pathname === '/api/ping') return json(res, 200, { ok: true, version: C.VERSION });
-        const t = tenantForKey(reg, req.headers['x-tf-key'] || url.searchParams.get('key'));
+        // POSTs need the key in a header and a JSON body: a web page on a tablet cannot forge that (CSRF).
+        if (req.method === 'POST' && !String(req.headers['content-type'] || '').startsWith('application/json')) return json(res, 415, { error: 'Send JSON' });
+        const key = req.headers['x-tf-key'] || (req.method === 'GET' ? url.searchParams.get('key') : null);
+        const t = tenantForKey(reg, key);
         if (!t) return json(res, 401, { error: 'Wrong key' });
+        if (url.pathname === '/api/login' && req.method === 'POST') {
+          const { pin } = await readBody(req, 1e4);
+          const r = t.login(pin, req.socket.remoteAddress || '?');
+          return r.error ? json(res, r.code, { error: r.error }) : json(res, 200, r);
+        }
+        if (url.pathname === '/api/logout' && req.method === 'POST') {
+          const { token } = await readBody(req, 1e4);
+          t.logout(token); return json(res, 200, { ok: true });
+        }
         if (url.pathname === '/api/health') return json(res, 200, { ok: true, location: t.id, seq: t.seq, day: t.state.day.no, version: C.VERSION });
-        if (url.pathname === '/api/config') return json(res, 200, t.config);
+        if (url.pathname === '/api/config') return json(res, 200, t.publicConfig);
         if (url.pathname === '/api/state') {
           const ids = (url.searchParams.get('ids') || '').split(',').filter(Boolean).slice(0, 5000);
           return json(res, 200, { seq: t.seq, state: t.state, known: ids.filter((i) => t.seen.has(i)) });
@@ -201,6 +262,7 @@ export function createApp({ dataDir, appDir = path.join(ROOT, 'app'), singleKey 
           return json(res, 200, await t.ingest(body.events));
         }
         if (url.pathname === '/api/stream') {
+          if (t.clients.size >= maxStreams) return json(res, 503, { error: 'Too many screens connected' });
           res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive' });
           res.write(`event: hello\ndata: ${JSON.stringify({ seq: t.seq })}\n\n`);
           t.clients.add(res);
@@ -232,6 +294,8 @@ export function createApp({ dataDir, appDir = path.join(ROOT, 'app'), singleKey 
       let p;
       try { p = decodeURIComponent(url.pathname); } catch { throw new HttpError(400, 'Bad path'); }
       if (p === '/') p = '/index.html';
+      // The demo config with PINs ships in app/data for the single-tablet demo. A server never serves it.
+      if (p.startsWith('/data/')) { res.writeHead(404, SECURITY_HEADERS); return res.end('Not found'); }
       const file = path.resolve(APP, '.' + path.posix.normalize(p));
       if (!file.startsWith(APP + path.sep) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) { res.writeHead(404, SECURITY_HEADERS); return res.end('Not found'); }
       res.writeHead(200, { 'Content-Type': TYPES[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-cache', ...SECURITY_HEADERS });

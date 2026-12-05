@@ -1,12 +1,16 @@
 {
   "name": "tableflow-os",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "description": "TableFlow OS: offline-first restaurant POS, kitchen display and day reports",
   "scripts": {
     "start": "node server/server.js",
+    "start:open": "TF_ALLOW_OPEN=1 node server/server.js",
+    "tenant": "node server/tenant.js",
     "test": "node --test test/*.test.js"
   },
-  "engines": { "node": ">=20" }
+  "engines": {
+    "node": ">=20"
+  }
 }

@@ -70,7 +70,26 @@ export const roundCash = (cents, step = 5) => (step > 1 ? Math.round(cents / ste
 // ---------- roles and permissions ----------
 export const ROLES = ['server', 'manager', 'admin', 'kitchen'];
 const KITCHEN_EVENTS = new Set(['ticket.bump', 'ticket.recall', 'item.soldout', 'clock.in', 'clock.out', 'break.start', 'break.end']);
-const MANAGER_EVENTS = new Set(['day.close', 'payment.refund']);
+const MANAGER_EVENTS = new Set(['day.close', 'payment.refund', 'service.end', 'rejected.resolve']);
+// Kitchen-screen pilot next to a certified till: TableFlow must not register money or hours.
+const MONEY_EVENTS = new Set(['payment.add', 'payment.refund', 'drawer.open', 'drawer.close', 'day.close', 'clock.in', 'clock.out', 'break.start', 'break.end']);
+export const kdsOnly = (config) => config.pilotMode === 'kds-only';
+
+// Which events the server only accepts with a PIN check done on the server (a staff session).
+// 'staff': the person in e.staff must have signed in with their PIN. 'manager': the person who did
+// it or who approved it must be a manager with a valid session.
+export function sessionNeeded(config, state, e) {
+  switch (e.type) {
+    case 'day.close': case 'payment.refund': case 'service.end': case 'rejected.resolve': return 'manager';
+    case 'line.void': {
+      const l = state.orders[e.orderId]?.lines.find((x) => x.lineId === e.lineId);
+      return l && l.status !== 'pending' ? 'manager' : null;
+    }
+    case 'clock.in': case 'clock.out': case 'break.start': case 'break.end':
+    case 'drawer.open': case 'drawer.close': case 'order.cancel': return 'staff';
+    default: return null;
+  }
+}
 const staffById = (config, id) => (config.staff || []).find((x) => x.id === id) || null;
 const isMgr = (st) => !!st && (st.role === 'manager' || st.role === 'admin');
 // True when the person who did the event, or the person who approved it with a PIN, is a manager.
@@ -84,6 +103,8 @@ function authorize(s, e, c) {
   if (e.approvedBy != null && !staffById(c, e.approvedBy)) throw new Error('Unknown approver');
   if (by.role === 'kitchen' && !KITCHEN_EVENTS.has(e.type)) throw new Error('Kitchen staff cannot do this');
   if (MANAGER_EVENTS.has(e.type) && !managerOnEvent(c, e)) throw new Error('Needs a manager');
+  if (kdsOnly(c) && MONEY_EVENTS.has(e.type)) throw new Error('Kitchen-screen pilot: payments, cash and hours stay on the main till');
+  if (!kdsOnly(c) && (e.type === 'order.close' || e.type === 'service.end')) throw new Error('Only in the kitchen-screen pilot');
 }
 
 // ---------- validation ----------
@@ -122,9 +143,13 @@ export function validateConfig(c) {
     if (!st.id || ids.has(st.id)) p.push(`staff ${st.id}: missing or duplicate id`);
     ids.add(st.id);
     if (!ROLES.includes(st.role)) p.push(`staff ${st.id}: unknown role ${st.role}`);
-    if (!/^\d{4,8}$/.test(String(st.pin || ''))) p.push(`staff ${st.id}: PIN must be 4 to 8 digits`);
-    else if (pins.has(st.pin)) p.push(`staff ${st.id}: PIN is used twice`);
-    pins.add(st.pin);
+    if (st.pinHash != null) {
+      if (!/^[0-9a-f]{64}$/.test(st.pinHash)) p.push(`staff ${st.id}: pinHash must be a sha256 hex string`);
+      else if (pins.has(st.pinHash)) p.push(`staff ${st.id}: PIN is used twice`);
+      pins.add(st.pinHash);
+    } else if (!/^\d{4,8}$/.test(String(st.pin || ''))) p.push(`staff ${st.id}: PIN must be 4 to 8 digits`);
+    else if (pins.has(pinHash(c, st.pin))) p.push(`staff ${st.id}: PIN is used twice`);
+    else pins.add(pinHash(c, st.pin));
   }
   const tids = new Set();
   for (const t of c.tables || []) {
@@ -153,7 +178,20 @@ export function validateConfig(c) {
     for (const a of it.allergens || []) if (!ALLERGENS[a]) p.push(`item ${it.id}: unknown allergen ${a}`);
   }
   if (c.cashRounding != null && ![1, 5, 10].includes(c.cashRounding)) p.push('cashRounding must be 1, 5 or 10');
+  if (c.pilotMode != null && !['full', 'kds-only'].includes(c.pilotMode)) p.push('pilotMode must be full or kds-only');
+  if (!(c.staff || []).some((st) => st.id === 'kitchen')) p.push('staff needs an id "kitchen" (used by kitchen screens without a login)');
   return p;
+}
+
+// PINs are stored and compared as a hash bound to the location (never in plain text on tablets).
+export const pinHash = (config, pin) => sha256(`tf-pin:${config.location?.id || ''}:${pin}`);
+
+// The config without secrets, as tablets receive it from the server.
+export function publicConfig(config) {
+  const lens = new Set();
+  const staff = (config.staff || []).map((st) => { if (st.pin) lens.add(String(st.pin).length); return { id: st.id, name: st.name, role: st.role }; });
+  const pinLengths = lens.size ? [...lens].sort((a, b) => a - b) : [4];
+  return { ...config, staff, pinLengths };
 }
 
 // Hour of day in the restaurant's time zone (the same on every device, whatever its clock settings).
@@ -274,6 +312,7 @@ export function initialState(config) {
     drawerLog: [],       // closed drawers of the current day
     voids: [],           // voided lines of the current day
     refunds: [],         // refunds of the current day
+    rejectedPayments: [],// payments a device took that were not accepted (today): staff must sort these out
     zReports: [],        // closed days (summary only)
     errors: [],          // rejected events (last 50)
   };
@@ -437,17 +476,27 @@ H['order.covers'] = (s, e) => {
 
 H['lines.add'] = (s, e, c) => {
   const o = openOrder(s, e.orderId);
+  if (!Array.isArray(e.lines) || !e.lines.length || e.lines.length > 200) throw new Error('Bad line');
   for (const l of e.lines) {
+    if (!l || typeof l !== 'object') throw new Error('Bad line');
     if (o.lines.some((x) => x.lineId === l.lineId)) continue;
-    if (s.soldOut[l.itemId]) throw new Error(`${l.name} is sold out`);
     if (!Number.isInteger(l.qty) || l.qty <= 0 || l.qty > 999 || !isCents(l.unit)) throw new Error('Bad line');
     if (typeof l.lineId !== 'string' || !ID_RE.test(l.lineId)) throw new Error('Bad line id');
-    vatRate(c, o.type, l.vatClass); // throws if unknown
-    o.lines.push({ ...l, status: 'pending', paidQty: 0, addedAt: e.at, by: e.staff });
+    // The line is rebuilt from the menu: price, name, VAT class and station never come from the tablet.
+    const item = (c.menu?.items || []).find((i) => i.id === l.itemId);
+    if (!item) throw new Error('Unknown menu item');
+    if (s.soldOut[item.id]) throw new Error(`${item.name} is sold out`);
+    if (l.course != null && !(Number.isInteger(l.course) && (c.courses ? String(l.course) in c.courses : l.course >= 0 && l.course <= 9))) throw new Error('Unknown course');
+    if (l.seat != null && !(Number.isInteger(l.seat) && l.seat >= 0 && l.seat <= 99)) throw new Error('Bad seat');
+    if (l.note != null && (typeof l.note !== 'string' || l.note.length > 200)) throw new Error('Note is too long');
+    const ref = buildLine(c, item, { lineId: l.lineId, qty: l.qty, sel: Array.isArray(l.sel) ? l.sel : [], seat: l.seat || 0, course: l.course ?? undefined, note: l.note || '' });
+    if (ref.unit !== l.unit || ref.name !== l.name || ref.vatClass !== l.vatClass || ref.station !== l.station) throw new Error(`${item.name}: price or details do not match the menu`);
+    vatRate(c, o.type, ref.vatClass); // throws if unknown
+    o.lines.push({ ...ref, status: 'pending', paidQty: 0, addedAt: e.at, by: e.staff });
   }
 };
 
-H['line.update'] = (s, e) => {
+H['line.update'] = (s, e, c) => {
   const o = openOrder(s, e.orderId);
   const l = o.lines.find((x) => x.lineId === e.lineId);
   if (!l) throw new Error('Unknown line');
@@ -456,9 +505,10 @@ H['line.update'] = (s, e) => {
     if (e.qty <= 0) { o.lines = o.lines.filter((x) => x !== l); return; }
     l.qty = e.qty;
   }
-  if (e.seat !== undefined) l.seat = e.seat;
-  if (e.course !== undefined) l.course = e.course;
-  if (e.note !== undefined) l.note = e.note;
+  if (e.qty !== undefined && (!Number.isInteger(e.qty) || e.qty > 999)) throw new Error('Bad quantity');
+  if (e.seat !== undefined) { if (!(Number.isInteger(e.seat) && e.seat >= 0 && e.seat <= 99)) throw new Error('Bad seat'); l.seat = e.seat; }
+  if (e.course !== undefined) { if (!Number.isInteger(e.course) || (c.courses && !(String(e.course) in c.courses))) throw new Error('Unknown course'); l.course = e.course; }
+  if (e.note !== undefined) { if (typeof e.note !== 'string' || e.note.length > 200) throw new Error('Note is too long'); l.note = e.note; }
 };
 
 H['line.void'] = (s, e, c) => {
@@ -556,8 +606,6 @@ H['payment.add'] = (s, e, c) => {
   const r = e.receipt;
   if (!r || typeof r !== 'object' || r.device !== e.device) throw new Error('Receipt does not belong to this device');
   if (!['cash', 'card', 'qr'].includes(e.method)) throw new Error('Unknown payment method');
-  const ch = s.chain[r.device] || { seq: 0, hash: '0'.repeat(64) };
-  if (r.seq !== ch.seq + 1 || r.prevHash !== ch.hash) throw new Error(`Receipt chain mismatch on ${r.device}`);
   // The receipt is built on the device: check it matches the payment before it counts in the Z-report.
   if (!Number.isInteger(e.amount) || e.amount <= 0) throw new Error('Payment amount must be a positive number of cents');
   if (!Number.isInteger(e.tip || 0) || (e.tip || 0) < 0) throw new Error('Tip must be zero or more');
@@ -568,15 +616,21 @@ H['payment.add'] = (s, e, c) => {
   const t = orderTotals(c, o);
   if (e.amount > t.due) throw new Error('Payment is more than what is due');
   if (o.lines.some((l) => l.status === 'pending')) throw new Error('Send or remove unsent items first');
+  // The VAT split must match the receipt and what is still unpaid per rate.
+  const left = unpaidByRate(c, o);
+  const alloc = e.alloc || {};
+  if (Object.values(alloc).reduce((a, g) => a + g, 0) !== e.amount) throw new Error('Payment VAT split does not add up');
+  for (const [rate, g] of Object.entries(alloc)) if (!Number.isInteger(g) || g < 0 || g > (left[rate] || 0)) throw new Error('Payment VAT split is more than what is due at that rate');
+  for (const b of r.byRate) if (alloc[b.rate] !== b.gross) throw new Error('Receipt VAT lines do not match the payment');
+  if (e.pick && itemsAmount(c, o, e.pick).amount !== e.amount) throw new Error('Paid items do not match the amount');
   if (e.pick) {
     for (const [id, q] of Object.entries(e.pick)) {
       const l = o.lines.find((x) => x.lineId === id);
       if (l) l.paidQty = Math.min(l.qty, (l.paidQty || 0) + q);
     }
   }
-  o.payments.push({ paymentId: e.paymentId, method: e.method, amount: e.amount, tip: e.tip || 0, tendered: e.tendered || 0, change: e.change || 0, rounding: e.rounding || 0, alloc: e.alloc, pick: e.pick || null, at: e.at, by: e.staff, receiptNo: r.no });
-  s.chain[r.device] = { seq: r.seq, hash: r.hash };
-  s.receipts.push(r);
+  const rec = chainReceipt(s, r);
+  o.payments.push({ paymentId: e.paymentId, method: e.method, amount: e.amount, tip: e.tip || 0, tendered: e.tendered || 0, change: e.change || 0, rounding: e.rounding || 0, alloc: e.alloc, pick: e.pick || null, at: e.at, by: e.staff, receiptNo: rec.no });
   if (t.due - e.amount <= 0) closeOrder(s, o, e.at);
 };
 
@@ -595,15 +649,34 @@ H['payment.refund'] = (s, e) => {
   }
   if (sum !== e.amount) throw new Error('Refund split does not add up');
   const r = e.receipt;
-  if (!r || r.kind !== 'refund' || r.device !== e.device || r.amount !== -e.amount || r.refundOf !== orig.no) throw new Error('Receipt does not match the refund');
-  const ch = s.chain[r.device] || { seq: 0, hash: '0'.repeat(64) };
-  if (r.seq !== ch.seq + 1 || r.prevHash !== ch.hash) throw new Error(`Receipt chain mismatch on ${r.device}`);
-  (s.refunds ||= []).push({ refundId: e.refundId, receiptNo: orig.no, orderId: orig.orderId, amount: e.amount, alloc: e.alloc, method: e.method, reason: e.reason, by: e.staff, approvedBy: e.approvedBy || null, at: e.at, refundNo: r.no });
-  s.chain[r.device] = { seq: r.seq, hash: r.hash };
-  s.receipts.push(r);
+  if (!r || r.kind !== 'refund' || r.device !== e.device || r.amount !== -e.amount || r.refundOf !== orig.no || r.method !== e.method) throw new Error('Receipt does not match the refund');
+  for (const b of r.byRate || []) if (-b.gross !== e.alloc[b.rate]) throw new Error('Receipt VAT lines do not match the refund');
+  if ((r.byRate || []).reduce((a, b) => a + b.gross, 0) !== r.amount) throw new Error('Receipt VAT lines do not add up');
+  if (sha256(r.prevHash + '|' + JSON.stringify({ ...r, hash: undefined, prevHash: undefined })) !== r.hash) throw new Error('Receipt hash is wrong');
+  const rec = chainReceipt(s, r);
+  (s.refunds ||= []).push({ refundId: e.refundId, receiptNo: orig.no, orderId: orig.orderId, amount: e.amount, alloc: e.alloc, method: e.method, reason: e.reason, by: e.staff, approvedBy: e.approvedBy || null, at: e.at, refundNo: rec.no });
   const o = s.orders[orig.orderId];
   if (o) o.refunded = (o.refunded || 0) + e.amount;
 };
+
+// Put an accepted receipt on the device's chain. Normally the device already numbered it right.
+// When an earlier receipt from the same device was rejected (e.g. two tablets paid the same bill
+// while offline), the device's numbers are one ahead: the receipt is renumbered here, the same way
+// on every device, so one rejected payment never blocks the ones after it. The number the device
+// printed is kept in renumberedFrom.
+function chainReceipt(s, r) {
+  const ch = s.chain[r.device] || { seq: 0, hash: '0'.repeat(64) };
+  let rec = r;
+  if (r.seq !== ch.seq + 1 || r.prevHash !== ch.hash) {
+    const seq = ch.seq + 1;
+    rec = { ...r, seq, no: `${r.device}-${String(seq).padStart(6, '0')}`, prevHash: ch.hash, renumberedFrom: r.no };
+    delete rec.hash;
+    rec.hash = sha256(ch.hash + '|' + JSON.stringify({ ...rec, prevHash: undefined }));
+  }
+  s.chain[r.device] = { seq: rec.seq, hash: rec.hash };
+  s.receipts.push(rec);
+  return rec;
+}
 
 function closeOrder(s, o, at) {
   o.status = 'closed'; o.closedAt = at;
@@ -617,6 +690,32 @@ H['order.cancel'] = (s, e) => {
   if (o.payments.length || o.lines.some((l) => l.status === 'sent')) throw new Error('Order has sent items or payments');
   o.status = 'cancelled'; o.closedAt = e.at;
   if (o.tableId != null) s.tables[o.tableId].orderId = null;
+};
+
+// Kitchen-screen pilot: the bill was settled on the main (certified) till. Frees the table.
+H['order.close'] = (s, e) => {
+  const o = openOrder(s, e.orderId);
+  if (o.lines.some((l) => l.status === 'pending')) throw new Error('Send or remove unsent items first');
+  closeOrder(s, o, e.at);
+  o.settledElsewhere = true;
+};
+
+// Kitchen-screen pilot: end of service. Clears tickets and finished orders. No Z-report: the
+// certified till makes the legal one.
+H['service.end'] = (s, e) => {
+  const open = Object.values(s.orders).filter((o) => o.status === 'open');
+  if (open.length) throw new Error(`${open.length} open order(s): close them first`);
+  s.orders = {}; s.tickets = {}; s.voids = [];
+  for (const t of Object.values(s.tables)) { t.orderId = null; t.reserved = false; }
+  s.lastServiceEnd = e.at;
+};
+
+// A manager confirms that a rejected payment was sorted out (refunded, or charged again).
+H['rejected.resolve'] = (s, e) => {
+  const x = (s.rejectedPayments || []).find((r) => r.id === e.rejectedId);
+  if (!x) throw new Error('Unknown rejected payment');
+  if (!e.note || typeof e.note !== 'string') throw new Error('Say how it was sorted out');
+  x.resolved = { at: e.at, by: e.approvedBy || e.staff, note: e.note.slice(0, 200) };
 };
 
 H['clock.in'] = (s, e) => {
@@ -668,7 +767,7 @@ H['day.close'] = (s, e, c) => {
   z.zNo = s.day.no; z.closedAt = e.at; z.closedBy = e.staff;
   s.zReports.push(z);
   s.day = { no: s.day.no + 1, openedAt: null };
-  s.orders = {}; s.tickets = {}; s.receipts = []; s.voids = []; s.refunds = []; s.clockLog = []; s.drawerLog = [];
+  s.orders = {}; s.tickets = {}; s.receipts = []; s.voids = []; s.refunds = []; s.rejectedPayments = []; s.clockLog = []; s.drawerLog = [];
   for (const t of Object.values(s.tables)) { t.orderId = null; t.reserved = false; }
 };
 
@@ -682,7 +781,14 @@ export function apply(config, state, event) {
     return next;
   } catch (err) {
     // keep the old state, remember why the event was rejected
-    return { ...state, errors: [...(state.errors || []).slice(-49), { id: event.id, type: event.type, msg: err.message }] };
+    const out = { ...state, errors: [...(state.errors || []).slice(-49), { id: event.id, type: event.type, msg: err.message }] };
+    // A rejected payment means money was taken that the report does not show: keep it for the day.
+    if (event.type === 'payment.add' || event.type === 'payment.refund') {
+      out.rejectedPayments = [...(state.rejectedPayments || []), { id: event.id, type: event.type, at: event.at, device: event.device, staff: event.staff,
+        orderId: event.orderId || null, receiptNo: event.receipt?.no || event.receiptNo || null, method: event.method || null,
+        amount: Number.isInteger(event.amount) ? event.amount : null, tip: Number.isInteger(event.tip) ? event.tip : 0, msg: err.message }];
+    }
+    return out;
   }
 }
 
@@ -735,14 +841,18 @@ export function buildReport(config, state) {
   }
   const voidAmount = state.voids.reduce((a, v) => a + v.amount, 0);
   const seqs = receipts.map((r) => r.no).sort();
+  const ranges = {};
+  for (const r of receipts) { const x = (ranges[r.device] ||= { device: r.device, first: r.no, last: r.no, count: 0 }); x.count++; if (r.no < x.first) x.first = r.no; if (r.no > x.last) x.last = r.no; }
   return {
     day: state.day.no, openedAt: state.day.openedAt, receipts: receipts.length,
-    firstReceipt: seqs[0] || null, lastReceipt: seqs[seqs.length - 1] || null,
+    firstReceipt: seqs[0] || null, lastReceipt: seqs[seqs.length - 1] || null, receiptRanges: Object.values(ranges),
     gross, tips, byRate: Object.values(byRate).sort((a, b) => a.rate - b.rate),
     byMethod: Object.values(byMethod), orders: orders.length, covers,
     avgPerCover: covers ? Math.round(gross / covers) : 0, avgPerOrder: orders.length ? Math.round(gross / orders.length) : 0,
     voids: { count: state.voids.length, amount: voidAmount }, hourly,
     refunds: { count: refundCount, amount: refundAmount }, rounding,
+    rejectedPayments: (state.rejectedPayments || []).map((x) => ({ at: x.at, device: x.device, staff: x.staff, receiptNo: x.receiptNo, method: x.method, amount: x.amount, msg: x.msg, resolved: x.resolved || null })),
+    renumbered: receipts.filter((r) => r.renumberedFrom).map((r) => ({ no: r.no, printedAs: r.renumberedFrom })),
     topItems: Object.values(items).sort((a, b) => b.amount - a.amount).slice(0, 10),
     perStaff: Object.values(perStaff), drawers: state.drawerLog, shifts: state.clockLog,
     chainProblems: verifyChain(receipts),

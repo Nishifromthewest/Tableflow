@@ -8,7 +8,8 @@
 // - Prints kitchen tickets per station and receipts on ESC/POS network printers (printers.json).
 // - On "day.close" (Z-report) it archives the day to archive/.
 //
-// Env: PORT (default 8080), TF_DATA (data folder), TF_KEY (optional key, single-restaurant mode).
+// Env: PORT (default 8080), TF_DATA (data folder), TF_KEY (key for the tablets, required in
+// single-restaurant mode), TF_ALLOW_OPEN=1 (no key: only for a test on your own computer).
 // Several restaurants: see docs/adr-002-tenancy.md and `node server/tenant.js`.
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -21,7 +22,7 @@ const PORT = Number(process.env.PORT || 8080);
 
 let app;
 try {
-  app = createApp({ dataDir: DATA, singleKey: process.env.TF_KEY || '' });
+  app = createApp({ dataDir: DATA, singleKey: process.env.TF_KEY || '', allowOpen: process.env.TF_ALLOW_OPEN === '1' });
 } catch (err) {
   console.error('TableFlow cannot start:', err.message);
   process.exit(1);

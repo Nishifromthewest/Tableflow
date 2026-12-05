@@ -1,0 +1,202 @@
+// Server tests: tenant isolation, keys, PIN sessions, validation. Each test starts a real HTTP
+// server on a random port with its own temporary data folder.
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createApp, hashKey } from '../server/app.js';
+import * as C from '../app/core.js';
+
+const baseConfig = JSON.parse(fs.readFileSync(new URL('../app/data/config.json', import.meta.url)));
+const quiet = { log() {}, error() {} };
+const apps = [];
+after(async () => { for (const a of apps) await a.close(); });
+
+function tmp() { return fs.mkdtempSync(path.join(os.tmpdir(), 'tf-')); }
+async function start(opts) {
+  const app = createApp({ log: quiet, ...opts });
+  apps.push(app);
+  await new Promise((r) => app.server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${app.server.address().port}`;
+  const call = async (p, { key, method = 'GET', body, headers = {} } = {}) => {
+    const h = { ...headers };
+    if (key) h['x-tf-key'] = key;
+    if (body !== undefined && !h['content-type']) h['content-type'] = 'application/json';
+    const r = await fetch(base + p, { method, headers: h, body: body === undefined ? undefined : (typeof body === 'string' ? body : JSON.stringify(body)) });
+    const text = await r.text();
+    let j = null; try { j = JSON.parse(text); } catch { /* not json */ }
+    return { status: r.status, body: j, text };
+  };
+  return { app, base, call };
+}
+
+// Two restaurants, each with its own folder, config and key.
+function twoTenants() {
+  const dir = tmp();
+  const mk = (id, name) => {
+    const cfg = JSON.parse(JSON.stringify(baseConfig));
+    cfg.location = { ...cfg.location, id, name };
+    fs.mkdirSync(path.join(dir, 'tenants', id), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'tenants', id, 'config.json'), JSON.stringify(cfg));
+  };
+  mk('alpha', 'Alpha Sushi'); mk('beta', 'Beta Grill');
+  fs.writeFileSync(path.join(dir, 'tenants.json'), JSON.stringify([
+    { id: 'alpha', name: 'Alpha Sushi', keyHash: hashKey('alpha-key-123456') },
+    { id: 'beta', name: 'Beta Grill', keyHash: hashKey('beta-key-1234567') },
+  ]));
+  return dir;
+}
+
+let n = 0;
+const ev = (type, p = {}) => ({ id: `T${process.pid}-${++n}`, type, at: '2026-12-05T18:00:00.000Z', device: 'POS1', staff: 'ana', ...p });
+
+test('single mode refuses to start without a key (unless allowed for a local test)', () => {
+  assert.throws(() => createApp({ dataDir: tmp(), log: quiet }), /TF_KEY/);
+  assert.throws(() => createApp({ dataDir: tmp(), singleKey: 'short', log: quiet }), /too short/);
+});
+
+test('tenant isolation: a key only opens its own restaurant', async () => {
+  const { call } = await start({ dataDir: twoTenants() });
+  const A = 'alpha-key-123456'; const B = 'beta-key-1234567';
+  assert.equal((await call('/api/state')).status, 401);
+  assert.equal((await call('/api/state', { key: 'guess' })).status, 401);
+  assert.equal((await call('/api/config', { key: A })).body.location.id, 'alpha');
+  assert.equal((await call('/api/config', { key: B })).body.location.id, 'beta');
+
+  // Alpha opens an order; Beta must not see it, and Alpha's log lands in Alpha's folder only.
+  const r = await call('/api/events', { key: A, method: 'POST', body: { events: [ev('order.open', { orderId: 'SECRET', tableId: 3, name: 'Guest of Alpha' })] } });
+  assert.deepEqual(r.body.rejected, []);
+  const sa = (await call('/api/state', { key: A })).body;
+  const sb = (await call('/api/state', { key: B })).body;
+  assert.ok(sa.state.orders.SECRET);
+  assert.equal(sb.state.orders.SECRET, undefined);
+  assert.equal(sb.seq, 0);
+  assert.equal(JSON.stringify(sb).includes('Guest of Alpha'), false);
+  // Asking for Alpha's event ids with Beta's key reveals nothing either.
+  const known = (await call(`/api/state?ids=${encodeURIComponent(sa.state.orders.SECRET ? Object.keys(sa.state.orders)[0] : '')}`, { key: B })).body.known;
+  assert.deepEqual(known, []);
+
+  // An event that claims to belong to another location is refused.
+  const cross = await call('/api/events', { key: B, method: 'POST', body: { events: [ev('order.open', { orderId: 'X', tableId: 1, loc: 'alpha' })] } });
+  assert.match(cross.body.rejected[0].msg, /another location/);
+  assert.equal((await call('/api/state', { key: A })).body.state.orders.X, undefined);
+
+  // The same event id in two restaurants is two different events (no cross-tenant dedup).
+  const shared = ev('order.open', { orderId: 'S', tableId: 2 });
+  await call('/api/events', { key: A, method: 'POST', body: { events: [shared] } });
+  await call('/api/events', { key: B, method: 'POST', body: { events: [shared] } });
+  assert.ok((await call('/api/state', { key: B })).body.state.orders.S);
+
+  // Archives and reports are per restaurant too.
+  assert.deepEqual((await call('/api/archive', { key: B })).body.files, []);
+  assert.equal((await call('/api/archive?file=../../tenants.json', { key: B })).status, 404);
+});
+
+test('tenant isolation: live stream only carries your own restaurant', async () => {
+  const { base, call } = await start({ dataDir: twoTenants() });
+  const ctrl = new AbortController();
+  const res = await fetch(base + '/api/stream?key=beta-key-1234567', { signal: ctrl.signal });
+  const reader = res.body.getReader();
+  let got = '';
+  const read = (async () => { try { for (;;) { const { value, done } = await reader.read(); if (done) break; got += new TextDecoder().decode(value); } } catch { /* aborted */ } })();
+  await call('/api/events', { key: 'alpha-key-123456', method: 'POST', body: { events: [ev('order.open', { orderId: 'ONLY-ALPHA', tableId: 4 })] } });
+  await call('/api/events', { key: 'beta-key-1234567', method: 'POST', body: { events: [ev('order.open', { orderId: 'BETA-OWN', tableId: 4 })] } });
+  await new Promise((r) => setTimeout(r, 150));
+  ctrl.abort(); await read;
+  assert.ok(got.includes('BETA-OWN'));
+  assert.equal(got.includes('ONLY-ALPHA'), false);
+});
+
+test('PINs never reach the tablet; login gives a session; wrong PINs lock out', async () => {
+  const { call } = await start({ dataDir: tmp(), singleKey: 'restaurant-key-1' });
+  const K = 'restaurant-key-1';
+  const cfg = (await call('/api/config', { key: K })).body;
+  assert.equal(JSON.stringify(cfg).includes('"pin"'), false);
+  assert.deepEqual(cfg.pinLengths, [4]);
+  assert.equal((await call('/data/config.json')).status, 404);
+  const ok = await call('/api/login', { key: K, method: 'POST', body: { pin: '9999' } });
+  assert.equal(ok.status, 200); assert.equal(ok.body.staff.role, 'manager'); assert.ok(ok.body.token.length > 20);
+  assert.equal((await call('/api/login', { key: 'nope-nope-nope', method: 'POST', body: { pin: '9999' } })).status, 401);
+  for (let i = 0; i < 5; i++) assert.equal((await call('/api/login', { key: K, method: 'POST', body: { pin: '1234' } })).status, 401);
+  assert.equal((await call('/api/login', { key: K, method: 'POST', body: { pin: '9999' } })).status, 429, 'locked out after 5 wrong PINs');
+});
+
+test('server checks the PIN session for sensitive events (TF-01)', async () => {
+  const dir = tmp();
+  const { call } = await start({ dataDir: dir, singleKey: 'restaurant-key-2' });
+  const K = 'restaurant-key-2';
+  const post = (events) => call('/api/events', { key: K, method: 'POST', body: { events } });
+  const sam = (await call('/api/login', { key: K, method: 'POST', body: { pin: '9999' } })).body.token;
+  const ana = (await call('/api/login', { key: K, method: 'POST', body: { pin: '1111' } })).body.token;
+
+  // Day close by a tablet that only claims to be the manager: refused.
+  let r = await post([ev('day.close', { staff: 'sam' })]);
+  assert.match(r.body.rejected[0].msg, /manager PIN/);
+  // A server's own token does not make them a manager.
+  r = await post([ev('day.close', { staff: 'ana', approvedBy: 'sam', auth: { approver: ana } })]);
+  assert.match(r.body.rejected[0].msg, /manager PIN/);
+  // Clocking someone else in without their PIN: refused.
+  r = await post([ev('clock.in', { staff: 'sam', auth: { staff: ana } })]);
+  assert.match(r.body.rejected[0].msg, /PIN/);
+  // With the right sessions it works, and the token is never stored or sent back.
+  r = await post([ev('clock.in', { staff: 'ana', auth: { staff: ana } }), ev('day.close', { staff: 'ana', approvedBy: 'sam', auth: { approver: sam } })]);
+  assert.deepEqual(r.body.rejected, []);
+  const st = (await call('/api/state', { key: K })).body.state;
+  assert.equal(st.zReports.length, 1);
+  assert.ok(st.clock.ana);
+  const logs = fs.readFileSync(path.join(dir, 'snapshot.json'), 'utf8') + fs.readdirSync(path.join(dir, 'archive')).map((f) => fs.readFileSync(path.join(dir, 'archive', f), 'utf8')).join('');
+  assert.equal(logs.includes(sam) || logs.includes(ana), false, 'session tokens are not written to disk logs');
+  // Logging out kills the session.
+  await call('/api/logout', { key: K, method: 'POST', body: { token: ana } });
+  r = await post([ev('clock.out', { staff: 'ana', auth: { staff: ana } })]);
+  assert.match(r.body.rejected[0].msg, /PIN/);
+});
+
+test('API validation: JSON only, header key for writes, bad events rejected, prices from the menu', async () => {
+  const { call } = await start({ dataDir: tmp(), singleKey: 'restaurant-key-3' });
+  const K = 'restaurant-key-3';
+  // CSRF-style text/plain post is refused
+  assert.equal((await call('/api/events', { key: K, method: 'POST', body: '{"events":[]}', headers: { 'content-type': 'text/plain' } })).status, 415);
+  // key in the URL is not enough for a write
+  assert.equal((await call('/api/events?key=' + K, { method: 'POST', body: { events: [] } })).status, 401);
+  assert.equal((await call('/api/events', { key: K, method: 'POST', body: '{bad json' })).status, 400);
+  assert.equal((await call('/api/events', { key: K, method: 'POST', body: { nope: 1 } })).status, 400);
+  const r = await call('/api/events', { key: K, method: 'POST', body: { events: [{ id: 'x' }, ev('made.up'), ev('order.open', { orderId: 'P', tableId: 1 })] } });
+  assert.equal(r.body.rejected.length, 2);
+  // A tablet sets its own price: refused (TF-04)
+  const line = C.buildLine(baseConfig, baseConfig.menu.items.find((i) => i.id === 'miso'), { lineId: 'LP1' });
+  const cheap = await call('/api/events', { key: K, method: 'POST', body: { events: [ev('lines.add', { orderId: 'P', lines: [{ ...line, unit: 1, name: 'Free sake' }] })] } });
+  assert.match(cheap.body.rejected[0].msg, /menu/);
+  const fair = await call('/api/events', { key: K, method: 'POST', body: { events: [ev('lines.add', { orderId: 'P', lines: [line] })] } });
+  assert.deepEqual(fair.body.rejected, []);
+  // static path traversal
+  assert.equal((await call('/..%2f..%2fpackage.json')).status, 404);
+  assert.equal((await call('/%2e%2e/server/app.js')).status, 404);
+});
+
+test('state survives a restart (snapshot + log replay) per tenant', async () => {
+  const dir = twoTenants();
+  const first = await start({ dataDir: dir });
+  await first.call('/api/events', { key: 'alpha-key-123456', method: 'POST', body: { events: [ev('order.open', { orderId: 'KEEP', tableId: 5 })] } });
+  await first.app.close();
+  const second = await start({ dataDir: dir });
+  assert.ok((await second.call('/api/state', { key: 'alpha-key-123456' })).body.state.orders.KEEP);
+  assert.equal((await second.call('/api/state', { key: 'beta-key-1234567' })).body.state.orders.KEEP, undefined);
+});
+
+test('bad tenants.json or a broken restaurant config stops the server from starting', () => {
+  const dir = twoTenants();
+  fs.writeFileSync(path.join(dir, 'tenants.json'), JSON.stringify([{ id: '../evil', keyHash: hashKey('x') }]));
+  assert.throws(() => createApp({ dataDir: dir, log: quiet }), /Bad tenant id/);
+  const dir2 = twoTenants();
+  const list = JSON.parse(fs.readFileSync(path.join(dir2, 'tenants.json')));
+  list[1].keyHash = list[0].keyHash;
+  fs.writeFileSync(path.join(dir2, 'tenants.json'), JSON.stringify(list));
+  assert.throws(() => createApp({ dataDir: dir2, log: quiet }), /share one key/);
+  const dir3 = twoTenants();
+  const cfgFile = path.join(dir3, 'tenants', 'beta', 'config.json');
+  const cfg = JSON.parse(fs.readFileSync(cfgFile)); cfg.menu.items[0].price = 'cheap';
+  fs.writeFileSync(cfgFile, JSON.stringify(cfg));
+  assert.throws(() => createApp({ dataDir: dir3, log: quiet }), /beta: config has problems/);
+});
