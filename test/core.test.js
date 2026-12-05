@@ -178,3 +178,20 @@ test('move order to another table', () => {
   assert.equal(C.tableStatus(s, 4), 'occupied');
   assert.equal(Object.values(s.tickets)[0].label, 'T4');
 });
+
+test('payment.add rejects receipts that do not match the payment', () => {
+  const o = 'OQA';
+  let s = run([ev('order.open', { orderId: o, tableId: 7 }), ev('lines.add', { orderId: o, lines: [line('karaage')] }), ev('order.send', { orderId: o })]);
+  const pm = C.preparePayment(config, s, { orderId: o, device: 'POS1', method: 'cash', at: '2026-12-05T19:00:00Z', paymentId: 'PQA', staff: 'ana' });
+  const rehash = (r) => { r.hash = C.sha256(r.prevHash + '|' + JSON.stringify({ ...r, hash: undefined, prevHash: undefined })); return r; };
+  const neg = structuredClone(pm); neg.amount = -500;
+  assert.throws(() => C.check(config, s, ev('payment.add', neg)), /positive/);
+  const low = structuredClone(pm); low.receipt.amount = 1; low.receipt.byRate = [{ rate: 12, net: 1, vat: 0, gross: 1 }]; rehash(low.receipt);
+  assert.throws(() => C.check(config, s, ev('payment.add', low)), /does not match/);
+  const vat = structuredClone(pm); vat.receipt.byRate[0].gross += 1; rehash(vat.receipt);
+  assert.throws(() => C.check(config, s, ev('payment.add', vat)), /add up/);
+  const hash = structuredClone(pm); hash.receipt.staff = 'marc';
+  assert.throws(() => C.check(config, s, ev('payment.add', hash)), /hash/);
+  s = C.check(config, s, ev('payment.add', pm));
+  assert.equal(s.orders[o].status, 'closed');
+});

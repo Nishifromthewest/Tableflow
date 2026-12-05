@@ -399,6 +399,12 @@ H['payment.add'] = (s, e, c) => {
   const r = e.receipt;
   const ch = s.chain[r.device] || { seq: 0, hash: '0'.repeat(64) };
   if (r.seq !== ch.seq + 1 || r.prevHash !== ch.hash) throw new Error(`Receipt chain mismatch on ${r.device}`);
+  // The receipt is built on the device: check it matches the payment before it counts in the Z-report.
+  if (!Number.isInteger(e.amount) || e.amount <= 0) throw new Error('Payment amount must be a positive number of cents');
+  if (!Number.isInteger(e.tip || 0) || (e.tip || 0) < 0) throw new Error('Tip must be zero or more');
+  if (r.amount !== e.amount || r.orderId !== o.id || (r.tip || 0) !== (e.tip || 0) || r.method !== e.method) throw new Error('Receipt does not match the payment');
+  if (!Array.isArray(r.byRate) || r.byRate.reduce((a, b) => a + b.gross, 0) !== r.amount) throw new Error('Receipt VAT lines do not add up');
+  if (sha256(r.prevHash + '|' + JSON.stringify({ ...r, hash: undefined, prevHash: undefined })) !== r.hash) throw new Error('Receipt hash is wrong');
   const t = orderTotals(c, o);
   if (e.amount > t.due) throw new Error('Payment is more than what is due');
   if (o.lines.some((l) => l.status === 'pending')) throw new Error('Send or remove unsent items first');
