@@ -408,3 +408,12 @@ test('sessions needed, public config hides PINs', () => {
   for (const st of hashed.staff) { st.pinHash = C.pinHash(hashed, st.pin); delete st.pin; }
   assert.deepEqual(C.validateConfig(hashed), []);
 });
+
+test('adoptConfig adds new tables and keeps removed ones only while in use', () => {
+  let s = run([ev('order.open', { orderId: 'AD', tableId: 24 })]);
+  const cfg = { ...config, tables: [...config.tables.filter((t) => t.id !== 24 && t.id !== 23), { id: 50, zone: config.tables[0].zone, seats: 4 }] };
+  const a = C.adoptConfig(cfg, s);
+  assert.ok(a.tables[50]); assert.ok(a.tables[24], 'table 24 has an open order: kept'); assert.equal(a.tables[23], undefined);
+  assert.equal(C.configVersion(config), C.configVersion(JSON.parse(JSON.stringify(config))));
+  assert.notEqual(C.configVersion(config), C.configVersion(cfg));
+});

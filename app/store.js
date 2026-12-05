@@ -139,8 +139,14 @@ export class Store {
     const url = 'api/stream' + (this.key ? '?key=' + encodeURIComponent(this.key) : '');
     const es = new EventSource(url);
     this.es = es;
-    es.addEventListener('hello', async () => {
+    es.addEventListener('hello', async (m) => {
       try {
+        // The server restarted with another config (new menu, tables, staff): take it over first.
+        const v = JSON.parse(m.data || '{}').configVersion;
+        if (v && this.config?.configVersion && v !== this.config.configVersion) {
+          const r = await fetch('api/config', { headers: this.headers(), cache: 'no-store' });
+          if (r.ok) { this.config = await r.json(); LS.set('config', this.config); this.configChanged = true; }
+        }
         await this.pull();
         this.online = true;
         // anything still in the outbox that the server already has is harmless: it de-duplicates by id

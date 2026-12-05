@@ -241,3 +241,35 @@ test('backup: every Z copies the data folder elsewhere; manual backup needs a ma
   for (let i = 0; i < 4; i++) backup(data, bdir, { keep: 2, now: new Date(Date.UTC(2027, 0, 1, 0, i)) });
   assert.equal(fs.readdirSync(bdir).filter((f) => f.startsWith('backup-')).length, 2);
 });
+
+test('a menu change between a crash and the restart does not lose the day (replay with the old config)', async () => {
+  const dir = tmp();
+  const cfg = JSON.parse(JSON.stringify(baseConfig));
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify(cfg));
+  const first = await start({ dataDir: dir, singleKey: 'restaurant-key-6' });
+  const K = 'restaurant-key-6';
+  const line = C.buildLine(cfg, cfg.menu.items.find((i) => i.id === 'karaage'), { lineId: 'CRASH1' });
+  await first.call('/api/events', { key: K, method: 'POST', body: { events: [ev('order.open', { orderId: 'CR', tableId: 1 }), ev('lines.add', { orderId: 'CR', lines: [line] })] } });
+  // "crash": close the HTTP server without the normal shutdown snapshot, so the log has to be replayed
+  first.app.server.close(); apps.splice(apps.indexOf(first.app), 1);
+  // the owner raises the price and adds a table before the server comes back
+  cfg.menu.items.find((i) => i.id === 'karaage').price += 100;
+  cfg.tables.push({ id: 99, zone: cfg.tables[0].zone, seats: 2 });
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify(cfg));
+  const second = await start({ dataDir: dir, singleKey: K });
+  const st = (await second.call('/api/state', { key: K })).body.state;
+  assert.equal(st.orders.CR.lines.length, 1, 'the line ordered before the crash is still there');
+  assert.equal(st.orders.CR.lines[0].unit, line.unit, 'at the price it had');
+  assert.ok(st.tables[99], 'the new table exists');
+  const pub = (await second.call('/api/config', { key: K })).body;
+  assert.equal(pub.menu.items.find((i) => i.id === 'karaage').price, line.unit + 100);
+  assert.ok(pub.configVersion);
+  // new orders use the new price
+  const l2 = C.buildLine(cfg, cfg.menu.items.find((i) => i.id === 'karaage'), { lineId: 'CRASH2' });
+  const r = await second.call('/api/events', { key: K, method: 'POST', body: { events: [ev('lines.add', { orderId: 'CR', lines: [l2] })] } });
+  assert.deepEqual(r.body.rejected, []);
+  // and a third start (no change) is stable
+  await second.app.close(); apps.splice(apps.indexOf(second.app), 1);
+  const third = await start({ dataDir: dir, singleKey: K });
+  assert.equal((await third.call('/api/state', { key: K })).body.state.orders.CR.lines.length, 2);
+});

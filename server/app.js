@@ -79,9 +79,13 @@ export function openTenant({ id, dir, configFile, log = console, onDayClosed = n
     return need === 'manager' ? 'Needs a manager PIN checked by the server: connect and try again' : 'Needs a PIN checked by the server: sign in again';
   };
 
-  // Load: snapshot, then replay the log after it.
+  // Load: snapshot, then replay the log after it. The log is replayed with the config it was
+  // written under (config.applied.json), not today's file: a menu or price change between a crash
+  // and the restart must not reject events that were valid when they happened.
+  const APPLIED = path.join(dir, 'config.applied.json');
+  const applied = readJson(APPLIED, null) || config;
   const snap = readJson(SNAP, null);
-  t.state = snap?.state || C.initialState(config);
+  t.state = snap?.state || C.initialState(applied);
   t.seq = snap?.seq || 0;
   for (const i of snap?.seen || []) t.seen.add(i);
   if (fs.existsSync(LOG)) {
@@ -89,7 +93,7 @@ export function openTenant({ id, dir, configFile, log = console, onDayClosed = n
       if (!line.trim()) continue;
       let e; try { e = JSON.parse(line); } catch { log.error(`${id}: skipping a damaged log line`); continue; }
       if (e.seq <= t.seq) continue;
-      t.state = C.apply(config, t.state, e); t.seq = e.seq; t.seen.add(e.id);
+      t.state = C.apply(applied, t.state, e); t.seq = e.seq; t.seen.add(e.id);
     }
   }
 
@@ -98,6 +102,14 @@ export function openTenant({ id, dir, configFile, log = console, onDayClosed = n
     fs.writeFileSync(tmp, JSON.stringify({ seq: t.seq, state: t.state, seen: [...t.seen].slice(-5000), at: new Date().toISOString() }));
     fs.renameSync(tmp, SNAP);
   };
+  // Switch to the current config: fold the replayed log into a snapshot first, then remember
+  // the new config as the one future events are applied with.
+  if (C.configVersion(applied) !== C.configVersion(config) || !fs.existsSync(APPLIED)) {
+    if (C.configVersion(applied) !== C.configVersion(config)) log.log(`${id}: config changed, state adopted`);
+    t.state = C.adoptConfig(config, t.state);
+    t.writeSnapshot();
+    fs.writeFileSync(APPLIED + '.tmp', JSON.stringify(config)); fs.renameSync(APPLIED + '.tmp', APPLIED);
+  }
 
   t.broadcast = (events) => {
     const msg = `data: ${JSON.stringify(events)}\n\n`;
@@ -272,7 +284,7 @@ export function createApp({ dataDir, appDir = path.join(ROOT, 'app'), singleKey 
         if (url.pathname === '/api/stream') {
           if (t.clients.size >= maxStreams) return json(res, 503, { error: 'Too many screens connected' });
           res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive' });
-          res.write(`event: hello\ndata: ${JSON.stringify({ seq: t.seq })}\n\n`);
+          res.write(`event: hello\ndata: ${JSON.stringify({ seq: t.seq, configVersion: t.publicConfig.configVersion })}\n\n`);
           t.clients.add(res);
           const ping = setInterval(() => res.write(': ping\n\n'), 20000);
           req.on('close', () => { t.clients.delete(res); clearInterval(ping); });
