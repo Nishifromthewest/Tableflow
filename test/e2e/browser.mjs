@@ -190,6 +190,19 @@ if (!PILOT) {
     await pos.waitForFunction(() => document.querySelector('#modal-card')?.textContent.includes('(this tablet)'));
     await act(pos, 'modal-close');
   });
+  await step('manager makes an online-order key in Settings; it is shown once', async () => {
+    await act(pos, 'tab', '[data-tab="settings"]');
+    await act(pos, 'integrations');
+    await pos.waitForTimeout(150);
+    if (await pos.$('#modal-card [data-k="9"]')) await pin(pos, '9999');
+    await pos.waitForFunction(() => document.querySelector('#modal-card')?.textContent.includes('Online connections'));
+    await act(pos, 'int-create');
+    await pos.fill('#prompt-in', 'deliveroo');
+    await act(pos, 'prompt-ok');
+    await pos.waitForFunction(() => document.querySelector('#modal-card')?.textContent.includes('int_'));
+    await shot(pos, 'integration-key');
+    await act(pos, 'modal-close');
+  });
 } else {
   await step('pilot: no Reports or Staff tab, no Pay button', async () => {
     const t = await pos.textContent('#nav');
@@ -216,6 +229,15 @@ if (!PILOT) {
     await kds.waitForFunction(() => !document.querySelector('.ticket'));
   });
 }
+await step('website order: comes in with an integration key and shows on the kitchen screen live', async () => {
+  const { integrationKey } = app.reg.tenants.get('default').createIntegration('website', 'sam');
+  const order = { source: 'web', externalId: 'ORD-E2E-1', createdAt: new Date().toISOString(), type: 'takeaway', customer: { name: 'Lena' },
+    readyAt: new Date(Date.now() + 1800e3).toISOString(), note: 'Pittig: medium', lines: [{ itemId: 'karaage', qty: 2 }, { itemId: 'salmon-nigiri', qty: 1 }], total: 0 };
+  const r = await fetch(URL0 + 'api/online/orders', { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${integrationKey}` }, body: JSON.stringify({ order }) });
+  if (r.status !== 200) throw new Error('intake ' + r.status + ' ' + (await r.text()));
+  await kds.waitForFunction(() => [...document.querySelectorAll('.ticket')].some((t) => t.textContent.includes('Web · Lena') && t.textContent.includes('PICKUP') && t.textContent.includes('Pittig')), null, { timeout: 10000 });
+  await shot(kds, PILOT ? 'pilot-kds-online' : 'kds-online');
+});
 await shot(pos, PILOT ? 'pilot-pos' : 'pos');
 await step('no errors in the browser console', async () => { if (errors.length) throw new Error(errors.join(' | ')); });
 await browser.close(); await app.close();

@@ -36,6 +36,13 @@ For a restaurant that keeps its certified (GKS) till for money and uses TableFlo
    - With two staff, run 3 tables and 1 takeaway end to end: order, send, kitchen bump, "Paid on main till", "End service".
    - Then pull the Wi-Fi plug for 5 minutes during a test order and check that it syncs afterwards.
 
+### Website orders (optional, after the first quiet service)
+1. On the website, set the pull key in `staff/includes/tableflow-config.php` (website team, docs/DEPLOYMENT.md §7).
+2. On the kitchen PC, put the same key in `<data folder>/online.json` (shape in `docs/online-orders.md`). Never in git.
+3. Restart TableFlow. Health (`/api/health`) shows `online.lastOkAt`.
+4. Place one test order on the website: it must show on the kitchen screen as "Web · <name>" within 15 seconds, and turn "accepted" on the website when the kitchen taps Start.
+5. Rollback: delete `online.json` and restart. The website's own kitchen screen keeps working.
+
 ## 2. Every service
 - **Start:** the tablets show "Synced". The kitchen screen shows its stations.
 - **During service:**
