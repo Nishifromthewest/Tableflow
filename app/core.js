@@ -7,7 +7,7 @@
 //
 // Money is always integer cents. Menu prices INCLUDE VAT (Belgian consumer prices).
 
-export const VERSION = '0.3.0';
+export const VERSION = '0.3.1';
 
 // ---------- money ----------
 export const eur = (cents) => {

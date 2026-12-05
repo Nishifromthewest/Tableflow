@@ -1,6 +1,6 @@
 {
   "name": "tableflow-os",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": true,
   "type": "module",
   "description": "TableFlow OS: offline-first restaurant POS, kitchen display and day reports",

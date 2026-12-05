@@ -109,8 +109,9 @@ Rules for changes:
   - Backup.
 - Audit of every module: `docs/platform-audit.md`.
 - Tests:
-  - `npm test`: 33 tests (core + server over HTTP).
-  - `NODE_PATH=$(npm root -g) node test/e2e/browser.mjs [pilot]`: browser run, 14/14 and 10/10.
+  - `npm test`: 38 tests (core + server over HTTP).
+  - `NODE_PATH=$(npm root -g) node test/e2e/browser.mjs [pilot]`: browser run, 15/15 and 10/10.
+- v0.3.1: per-tablet keys, crash replay with the applied config, end-of-service archive and backup in the pilot, systemd unit, pilot runbook.
 - Every new event type also needs a line in `C.sessionNeeded` if it touches money, hours or manager rights, and a test in `test/core.test.js` or `test/server.test.js`.
 - The receipt says "GEEN GELDIG BTW-KASTICKET" while `fiscalMode` is `training`. Never change that to `certified` without real GKS certification.
 - The NANI pilot runs with `pilotMode: "kds-only"`. TableFlow never registers money next to the certified Vanhoffelen till.

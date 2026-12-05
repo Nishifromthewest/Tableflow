@@ -182,6 +182,15 @@ export function openTenant({ id, dir, configFile, log = console, onDayClosed = n
     if (onDayClosed) onDayClosed(t);
   }
 
+  // Kitchen-screen pilot: no Z, so the end of service closes the log instead (and triggers the backup).
+  function archiveService(rec) {
+    t.writeSnapshot(); t.sinceSnap = 0;
+    const stamp = rec.receivedAt.slice(0, 19).replace(/:/g, '-');
+    fs.renameSync(LOG, path.join(dir, 'archive', `events-service-${stamp}.jsonl`));
+    log.log(`${id}: service ended, log archived`);
+    if (onDayClosed) onDayClosed(t);
+  }
+
   // Accept events from a device. `fromDevice` is set when the request came with a tablet's own key. Every event is checked for shape first, then by the reducer
   // (permissions, money rules). Events the reducer rejects are still logged for the audit trail.
   t.ingest = async (events, fromDevice = null) => {
@@ -206,6 +215,7 @@ export function openTenant({ id, dir, configFile, log = console, onDayClosed = n
       t.sinceSnap++;
       sideEffects(before, t.state, rec).catch((x) => log.error(`${id}: print error:`, x.message));
       if (rec.type === 'day.close' && t.state.day.no !== before.day.no) archiveDay(before);
+      if (rec.type === 'service.end' && t.state.lastServiceEnd === rec.at && before.lastServiceEnd !== rec.at) archiveService(rec);
     }
     if (accepted.length) t.broadcast(accepted);
     if (t.sinceSnap >= 50) { t.writeSnapshot(); t.sinceSnap = 0; }

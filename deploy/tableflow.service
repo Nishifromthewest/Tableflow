@@ -1,0 +1,28 @@
+# systemd unit for the TableFlow server (Linux mini PC / Raspberry Pi).
+# Install: sudo cp deploy/tableflow.service /etc/systemd/system/ && sudo systemctl enable --now tableflow
+# Put the secrets in /etc/tableflow.env (chmod 600), never in this file:
+#   TF_KEY=<long random key>
+#   TF_BACKUP_DIR=/mnt/backup/tableflow
+[Unit]
+Description=TableFlow sync server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=tableflow
+WorkingDirectory=/opt/tableflow
+Environment=PORT=8080
+Environment=TF_DATA=/var/lib/tableflow
+EnvironmentFile=/etc/tableflow.env
+ExecStart=/usr/bin/node server/server.js
+Restart=always
+RestartSec=2
+# SIGTERM makes the server write its snapshot before it stops
+KillSignal=SIGTERM
+TimeoutStopSec=10
+NoNewPrivileges=true
+ProtectSystem=full
+ReadWritePaths=/var/lib/tableflow /mnt/backup
+
+[Install]
+WantedBy=multi-user.target

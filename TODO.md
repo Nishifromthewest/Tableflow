@@ -23,7 +23,7 @@ Last update: 5 Dec 2026 (v0.3.0, Satoshi, overnight sprint: see docs/platform-au
 - [ ] Email/password for owners in the cloud back office
 - [x] Roles: server, manager, kitchen (admin = manager for now)
 - [x] Several restaurants per server: one folder + key each, events stamped with `loc`, isolation tests (`docs/adr-002-tenancy.md`)
-- [ ] Per-device tokens (a key per tablet, revocable)
+- [x] Per-device tokens: a key per tablet, bound to its device name, revocable; `requireDeviceTokens` (v0.3.1)
 - [x] Environments: local (one command). Staging and production come with the cloud version.
 
 ## Phase 2: Core MVP Features (P0)
@@ -71,7 +71,7 @@ Last update: 5 Dec 2026 (v0.3.0, Satoshi, overnight sprint: see docs/platform-au
 - [x] EU-14 allergens on items and kitchen tickets (chef sign-off still needed for NANI)
 - [x] Browser end-to-end script `test/e2e/browser.mjs` (full + pilot)
 - [ ] Offline sign-in stores PIN hashes on the tablet: consider per-device secrets or a longer PIN
-- [ ] Config versioning so a mid-day menu change cannot break a crash replay
+- [x] Config versioning: replay with the config the log was written under, adopt the new config after (v0.3.1)
 
 ## Phase 3: Restaurant-Critical Features (P0)
 
@@ -118,7 +118,8 @@ Last update: 5 Dec 2026 (v0.3.0, Satoshi, overnight sprint: see docs/platform-au
 - [ ] Decide with Webdev Zelda: online orders from naniantwerp.be flow into TableFlow as takeaway tickets (one kitchen screen, not two)
 - [ ] Hardware for the pilot (see the business plan): mini PC as server, 1 kitchen tablet, 1 kitchen printer
 - [ ] Load NANI's real menu, stations and tables into the config
-- [ ] Staff training (15 min) and a one-page "what to do if" card
+- [x] Pilot runbook (`docs/pilot-runbook.md`) and a Dutch staff card (project folder `14_IT_TableFlow/`), both drafts
+- [ ] Staff training (15 min)
 - [ ] Collect feedback after each service for the first 2 weeks
 - [ ] Fix the top 10 friction points before a second restaurant
 

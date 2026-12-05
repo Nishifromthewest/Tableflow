@@ -315,3 +315,19 @@ test('a tablet key of one restaurant does not open another', async () => {
   // a manager session of Alpha is worthless at Beta
   assert.equal((await call('/api/devices/enroll', { key: B, method: 'POST', body: { device: 'POS9', token: sam } })).status, 403);
 });
+
+test('kitchen-screen pilot: end of service archives the log and makes a backup', async () => {
+  const dir = tmp(); const bdir = tmp();
+  const cfg = JSON.parse(JSON.stringify(baseConfig)); cfg.pilotMode = 'kds-only';
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify(cfg));
+  const { call } = await start({ dataDir: dir, singleKey: 'restaurant-key-8', backupDir: bdir });
+  const K = 'restaurant-key-8';
+  const sam = (await call('/api/login', { key: K, method: 'POST', body: { pin: '9999' } })).body.token;
+  const line = C.buildLine(cfg, cfg.menu.items.find((i) => i.id === 'miso'), { lineId: 'SE1' });
+  const r = await call('/api/events', { key: K, method: 'POST', body: { events: [ev('order.open', { orderId: 'SE', tableId: 1 }), ev('lines.add', { orderId: 'SE', lines: [line] }), ev('order.send', { orderId: 'SE' }), ev('order.close', { orderId: 'SE' }), ev('service.end', { staff: 'sam', auth: { staff: sam } })] } });
+  assert.deepEqual(r.body.rejected, []);
+  assert.ok(fs.readdirSync(path.join(dir, 'archive')).some((f) => f.startsWith('events-service-')));
+  assert.equal(fs.existsSync(path.join(dir, 'events.jsonl')), false);
+  assert.equal(fs.readdirSync(bdir).filter((f) => f.startsWith('backup-')).length, 1);
+  assert.deepEqual((await call('/api/state', { key: K })).body.state.orders, {});
+});

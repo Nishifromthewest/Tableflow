@@ -46,9 +46,23 @@
 - It keeps the newest 30 copies. It skips session files.
 - A copy only gets its final name once it is complete.
 
+### 6. Tablets with their own key (v0.3.1)
+- A manager links a tablet from Settings. The server gives it a `dev_…` key bound to the tablet's device name and stores only the hash in `devices.json`.
+- Events sent with that key must carry that device name, including on receipts, so one tablet cannot write into another tablet's receipt chain.
+- A lost tablet is revoked from Settings → Linked tablets, and its key stops working at once.
+- With `"requireDeviceTokens": true`, the restaurant key can only sign in and link, list or revoke tablets.
+
+### 7. Config changes and crash recovery (v0.3.1)
+- The server keeps `config.applied.json`: the config the current log was written under.
+- After a restart, the log is replayed with that config, then folded into a snapshot, and only then is the new config adopted. New tables are added; removed tables stay while they have an open order.
+- Tablets get a `configVersion` in the stream's hello and reload the config when it changed.
+
+### 8. Kitchen-screen pilot
+- There is no Z in the pilot. "End service" archives the log (`archive/events-service-*.jsonl`) and triggers the backup.
+
 ## Consequences and limits (honest list)
 - **Offline sign-in.** A tablet keeps a hash of PINs that signed in on it before, so it can unlock without Wi-Fi. Four-digit PINs can be guessed from that hash by someone who holds the tablet. Offline sessions carry no server token, so payments and manager actions wait until the network is back. Set `"offlineLogin": false` to turn offline sign-in off.
 - **Who did it.** Non-sensitive events (orders, sends, bumps) are trusted from any tablet with the key, under the name the tablet gives.
-- **Tablet ownership.** A key identifies a restaurant, not a single tablet. Per-device tokens are a next step, needed for GKS.
-- **Config changes.** Events are checked against the current config. If the menu prices change mid-day and the server then crashes, a replay can reject that day's earlier lines. Change the menu after a Z, and restart cleanly (the server writes a snapshot on SIGTERM).
+- **Tablet ownership.** Per-tablet keys exist (section 6) but are optional. Turn on `requireDeviceTokens` for any restaurant beyond the pilot.
+- **Config changes.** Solved for restarts (section 7). A tablet that is offline while the config changes keeps the old menu until it reconnects. Lines it sends with an old price are then refused and shown in red, so staff re-enter them.
 - **Cloud.** In the cloud version the same rules move to Postgres: one schema per tenant, or `tenant_id` with row-level security. The reducer stays the same.
