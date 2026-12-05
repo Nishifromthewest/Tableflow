@@ -417,3 +417,33 @@ test('adoptConfig adds new tables and keeps removed ones only while in use', () 
   assert.equal(C.configVersion(config), C.configVersion(JSON.parse(JSON.stringify(config))));
   assert.notEqual(C.configVersion(config), C.configVersion(cfg));
 });
+
+test('menu editor: changes are checked, hidden dishes cannot be ordered, old lines keep their price', () => {
+  const c1 = C.applyMenuChange(config, { op: 'item.update', id: 'karaage', fields: { price: 1250, allergens: ['gluten', 'egg'], allergensChecked: true } });
+  assert.equal(c1.menu.items.find((i) => i.id === 'karaage').price, 1250);
+  assert.equal(config.menu.items.find((i) => i.id === 'karaage').price, 1100, 'the original config is not changed');
+  assert.throws(() => C.applyMenuChange(config, { op: 'item.update', id: 'karaage', fields: { price: 12.5 } }), /cents/);
+  assert.throws(() => C.applyMenuChange(config, { op: 'item.update', id: 'karaage', fields: { allergens: ['unicorn'] } }), /allergen/);
+  assert.throws(() => C.applyMenuChange(config, { op: 'item.update', id: 'karaage', fields: { groups: [] } }), /cannot be changed/);
+  assert.throws(() => C.applyMenuChange(config, { op: 'item.update', id: 'ghost', fields: {} }), /Unknown/);
+  assert.throws(() => C.applyMenuChange(config, { op: 'item.update', id: 'karaage', fields: { name: '' } }), /Name/);
+  const id = C.slugId('Spicy Tuna Roll', config.menu.items.map((i) => i.id));
+  assert.equal(id, 'spicy-tuna-roll');
+  assert.equal(C.slugId('Karaage', ['karaage']), 'karaage-2');
+  const c2 = C.applyMenuChange(c1, { op: 'item.add', item: { id, name: 'Spicy tuna roll', price: 1400, cat: config.menu.items[0].cat, vat: 'food', station: 'kitchen', course: 1, junk: 'x' } });
+  assert.equal(c2.menu.items.at(-1).junk, undefined);
+  assert.throws(() => C.applyMenuChange(c2, { op: 'item.add', item: { id, name: 'Again', price: 1, cat: config.menu.items[0].cat, vat: 'food' } }), /already/);
+  assert.throws(() => C.applyMenuChange(c2, { op: 'item.add', item: { id: 'x1', name: 'Bad', price: 100, cat: 'nope', vat: 'food' } }), /category/);
+  // an order line from before the price change keeps its price; new lines use the new price
+  let s = run([ev('order.open', { orderId: 'ME', tableId: 9 }), ev('lines.add', { orderId: 'ME', lines: [line('karaage')] })]);
+  const st = C.adoptConfig(c2, s);
+  const l2 = C.buildLine(c2, c2.menu.items.find((i) => i.id === 'karaage'), { lineId: 'ME2' });
+  const s2 = C.check(c2, st, ev('lines.add', { orderId: 'ME', lines: [l2] }));
+  assert.deepEqual(s2.orders.ME.lines.map((l) => l.unit), [1100, 1250]);
+  assert.throws(() => C.check(c2, st, ev('lines.add', { orderId: 'ME', lines: [line('karaage')] })), /menu/, 'old price refused after the change');
+  const c3 = C.applyMenuChange(c2, { op: 'item.update', id: 'miso', fields: { hidden: true } });
+  const miso = C.buildLine(c3, c3.menu.items.find((i) => i.id === 'miso'), { lineId: 'ME3' });
+  assert.throws(() => C.check(c3, st, ev('lines.add', { orderId: 'ME', lines: [miso] })), /not on the menu/);
+  const c4 = C.applyMenuChange(c3, { op: 'item.update', id: 'miso', fields: { hidden: null } });
+  assert.equal('hidden' in c4.menu.items.find((i) => i.id === 'miso'), false);
+});

@@ -157,12 +157,29 @@ if (!PILOT) {
     const st = app.reg.tenants.get('default').state;
     if (!Object.values(st.orders).some((o) => o.tableId === 3)) throw new Error('not on server');
   });
+  await step('menu editor: a manager changes a price; the kitchen screen tablet gets the new menu live', async () => {
+    await act(pos, 'tab', '[data-tab="settings"]');
+    await pos.evaluate(() => { document.querySelector('[data-act="lock"]').click(); });
+    await pin(pos, '9999');
+    await act(pos, 'tab', '[data-tab="settings"]');
+    await act(pos, 'menu-editor');
+    await pos.click('[data-act="menu-edit"][data-id="karaage"]');
+    await pos.fill('#mi-price', '12,50');
+    await pos.click('[data-act="mi-al"][data-k="gluten"]');
+    await act(pos, 'menu-save');
+    await pos.waitForFunction(() => document.body.textContent.includes('Menu saved'));
+    await act(pos, 'modal-close');
+    await kds.waitForFunction(() => JSON.parse(localStorage.getItem('tf.config')).menu.items.find((i) => i.id === 'karaage').price === 1250, null, { timeout: 10000 });
+    const cfg = JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8'));
+    if (cfg.menu.items.find((i) => i.id === 'karaage').price !== 1250) throw new Error('not saved on the server');
+  });
   await step('manager links this tablet with its own key; it keeps syncing; the key can be listed', async () => {
     // both pages share this origin's storage and the kitchen page set kdsMode: undo that for the till page
     await pos.evaluate(() => localStorage.setItem('tf.kdsMode', 'false'));
     await act(pos, 'tab', '[data-tab="settings"]');
     await act(pos, 'link-device');
-    await pin(pos, '9999');
+    await pos.waitForTimeout(150);
+    if (await pos.$('#modal-card [data-k="9"]')) await pin(pos, '9999'); // signed in as a server: a manager confirms
     await pos.waitForFunction(() => (localStorage.getItem('tf.key') || '').includes('dev_'));
     await pos.waitForTimeout(2500);
     try { await pos.waitForSelector('#lock.open .pinpad', { timeout: 15000 }); } catch { throw new Error('after reload: ' + (await pos.evaluate(() => document.body.innerHTML.slice(0, 600) + ' | lock=' + document.getElementById('lock')?.className))); }

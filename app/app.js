@@ -261,7 +261,7 @@ function renderOrder() {
   const cats = c.menu.categories;
   if (!ui.cat) ui.cat = cats[0].id;
   const counts = {}; o.lines.forEach((l) => { if (l.status !== 'void') counts[l.itemId] = (counts[l.itemId] || 0) + l.qty; });
-  const items = c.menu.items.filter((i) => i.cat === ui.cat);
+  const items = c.menu.items.filter((i) => i.cat === ui.cat && !i.hidden);
   return `<div class="pane"><div class="cats">${cats.map((k) => `<button class="chip ${ui.cat === k.id ? 'active' : ''}" data-act="cat" data-id="${k.id}">${esc(k.name)}</button>`).join('')}</div>
     <div class="menu-grid">${items.map((i) => `<button class="mi ${s.soldOut[i.id] ? 'out' : ''}" data-act="item" data-id="${i.id}">
       ${counts[i.id] ? `<span class="cnt">${counts[i.id]}</span>` : ''}<div class="nm">${esc(i.name)}</div>${i.allergens?.length ? `<div class="al">${esc(allergenText(i))}</div>` : ''}
@@ -361,7 +361,7 @@ function soldOutModal() {
   openModal(() => {
     const s = S();
     return `<div class="modal-title">Sold out</div><div class="modal-sub">Tap to switch an item off or on for everyone.</div>
-      <div class="opts">${cfg().menu.items.map((i) => `<button class="opt ${s.soldOut[i.id] ? 'on' : ''}" data-act="toggle-86" data-id="${i.id}">${esc(i.name)}${s.soldOut[i.id] ? ' <span class="pp">OUT</span>' : ''}</button>`).join('')}</div>
+      <div class="opts">${cfg().menu.items.filter((i) => !i.hidden).map((i) => `<button class="opt ${s.soldOut[i.id] ? 'on' : ''}" data-act="toggle-86" data-id="${i.id}">${esc(i.name)}${s.soldOut[i.id] ? ' <span class="pp">OUT</span>' : ''}</button>`).join('')}</div>
       <div class="row" style="margin-top:14px"><button class="btn grow" data-act="modal-close">Done</button></div>`;
   }, {}, true);
 }
@@ -613,6 +613,7 @@ function renderSettings() {
       <div class="row wrap" style="margin-top:10px">${store.mode === 'server' ? '<button class="btn sm" data-act="mode-local">Work without server</button>' : '<button class="btn sm" data-act="mode-server">Look for server</button>'}
       <button class="btn sm" data-act="set-key">Server key</button>
       ${store.mode === 'server' ? (LS.get('deviceLinked', false) ? '<span class="dim" style="font-size:12px">Linked with its own key</span>' : '<button class="btn sm primary" data-act="link-device">Link this tablet (manager)</button>') + '<button class="btn sm" data-act="list-devices">Linked tablets</button>' : ''}</div></div></div>
+    ${isManager() ? '<div class="card"><div class="h-label">Menu</div><div class="muted" style="font-size:13px">Prices, names, allergens, hidden dishes and new dishes. Saved on the server and sent to every tablet.</div><button class="btn primary" style="margin-top:10px" data-act="menu-editor">Edit the menu</button></div>' : ''}
     <div class="grid2"><div class="card"><div class="h-label">Printers</div><div class="muted" style="font-size:13px">Set printer addresses on the server in data/printers.json. Test each one here.</div>
       <div class="opts" style="margin-top:10px">${[...Object.keys(c.stations), 'receipt'].map((k) => `<button class="opt" data-act="print-test" data-t="${k}">${esc(c.stations[k] || 'Receipt')}</button>`).join('')}</div></div>
     <div class="card"><div class="h-label">Data</div><div class="row wrap"><button class="btn sm" data-act="export-all">Export everything (JSON)</button><button class="btn sm red" data-act="reset-device">Reset this device</button></div>
@@ -638,6 +639,57 @@ function alertsHtml() {
     out.push(`<div class="warn"><span class="grow"><b>Not saved:</b> ${esc(x.type)}${x.amount ? ' ' + eur(x.amount) : ''} at ${hm(x.at)}. ${esc(x.msg)}</span><button class="btn sm ghost" data-act="dismiss-rejected" data-id="${esc(x.id)}">OK</button></div>`);
   }
   return out.join('');
+}
+
+// ---------- MENU EDITOR (manager) ----------
+// Changes apply to new orders at once on every tablet. Lines already ordered keep their price.
+function openMenuEditor(tok) {
+  ui.menuTok = tok; ui.menuCat = ui.menuCat || cfg().menu.categories[0]?.id;
+  openModal(() => {
+    const c = cfg(); const items = c.menu.items.filter((i) => i.cat === ui.menuCat);
+    const unchecked = c.menu.items.filter((i) => i.allergensChecked === false && !i.hidden).length;
+    return `<div class="row"><div class="grow"><div class="modal-title">Menu</div><div class="modal-sub">Changes go to every tablet at once. Dishes already ordered keep their price.${unchecked ? ` · ${unchecked} dish(es) with allergens not checked yet` : ''}</div></div>
+        <button class="btn sm primary" data-act="menu-new">+ New dish</button></div>
+      <div class="cats">${c.menu.categories.map((k) => `<button class="chip ${ui.menuCat === k.id ? 'active' : ''}" data-act="menu-cat" data-id="${esc(k.id)}">${esc(k.name)}</button>`).join('')}</div>
+      <div style="max-height:52vh;overflow:auto"><table class="t">${items.map((i) => `<tr><td><b>${esc(i.name)}</b>${i.hidden ? ' <span class="dim">· hidden</span>' : ''}<div class="al">${i.allergens?.length ? esc(allergenText(i)) : (i.allergensChecked ? 'no allergens' : 'allergens not filled in')}</div></td>
+        <td class="n mono">${eur(i.price)}</td><td class="n"><button class="btn sm" data-act="menu-edit" data-id="${esc(i.id)}">Edit</button></td></tr>`).join('') || '<tr><td class="dim">No dishes in this category</td></tr>'}</table></div>
+      <div class="row" style="margin-top:14px"><button class="btn grow" data-act="modal-close">Close</button></div>`;
+  }, {}, true);
+}
+function menuItemForm(item, isNew) {
+  const c = cfg();
+  const sel = (id, opts, val) => `<select id="${id}">${opts.map(([v, l]) => `<option value="${esc(v)}" ${String(v) === String(val) ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>`;
+  openModal((m) => `<div class="modal-title">${isNew ? 'New dish' : esc(item.name)}</div>
+    <div class="col"><label class="muted">Name</label><input id="mi-name" value="${esc(m.name)}" maxlength="80" autocomplete="off">
+    <label class="muted">Price incl. VAT</label><input id="mi-price" inputmode="decimal" value="${esc(m.price)}">
+    ${isNew ? `<div class="row wrap"><div class="col grow"><label class="muted">Category</label>${sel('mi-cat', c.menu.categories.map((k) => [k.id, k.name]), m.cat)}</div>
+      <div class="col grow"><label class="muted">VAT class</label>${sel('mi-vat', Object.keys(c.vat.dinein).filter((k) => !k.startsWith('_')).map((k) => [k, k]), m.vat)}</div>
+      <div class="col grow"><label class="muted">Station</label>${sel('mi-station', Object.entries(c.stations), m.station)}</div>
+      <div class="col grow"><label class="muted">Course</label>${sel('mi-course', Object.entries(c.courses), m.course)}</div></div>` : ''}
+    <label class="muted">Allergens</label><div class="opts">${Object.entries(C.ALLERGENS).map(([k, l]) => `<button class="opt ${m.allergens.includes(k) ? 'on' : ''}" data-act="mi-al" data-k="${k}">${esc(l)}</button>`).join('')}</div>
+    <label class="row"><input type="checkbox" id="mi-checked" style="width:auto" ${m.checked ? 'checked' : ''}> <span>Allergens checked by the chef</span></label>
+    <label class="row"><input type="checkbox" id="mi-hidden" style="width:auto" ${m.hidden ? 'checked' : ''}> <span>Hidden from the menu (not orderable)</span></label></div>
+    <div class="row" style="margin-top:14px"><button class="btn grow" data-act="menu-back">Back</button><button class="btn grow primary" data-act="menu-save">Save</button></div>`,
+  { item, isNew, name: item.name || '', price: item.price != null ? (item.price / 100).toFixed(2).replace('.', ',') : '', cat: item.cat || ui.menuCat, vat: item.vat || 'food', station: item.station || Object.keys(c.stations)[0], course: item.course ?? 1,
+    allergens: [...(item.allergens || [])], checked: item.allergensChecked !== false && !isNew, hidden: !!item.hidden }, true);
+}
+function menuFormRead(m) {
+  m.name = $('mi-name').value; m.price = $('mi-price').value; m.checked = $('mi-checked').checked; m.hidden = $('mi-hidden').checked;
+  if ($('mi-cat')) { m.cat = $('mi-cat').value; m.vat = $('mi-vat').value; m.station = $('mi-station').value; m.course = Number($('mi-course').value); }
+}
+async function menuSave() {
+  const m = modalState; menuFormRead(m);
+  const price = C.toCents(m.price);
+  if (!m.name.trim()) return toast('A name is needed', 'err');
+  if (!(price >= 0) || !/\d/.test(m.price)) return toast('Enter a price', 'err');
+  const fields = { name: m.name.trim(), price, allergens: m.allergens, allergensChecked: m.checked, hidden: m.hidden || null };
+  const change = m.isNew
+    ? { op: 'item.add', item: { id: C.slugId(m.name, cfg().menu.items.map((i) => i.id)), ...fields, hidden: m.hidden || undefined, cat: m.cat, vat: m.vat, station: m.station, course: m.course } }
+    : { op: 'item.update', id: m.item.id, fields };
+  try {
+    await store.saveMenu([change], ui.menuTok);
+    toast('Menu saved', 'ok'); ui.menuCat = m.cat || ui.menuCat; openMenuEditor(ui.menuTok);
+  } catch (err) { toast(err.message, 'err'); }
 }
 
 // ---------- render ----------
@@ -755,6 +807,16 @@ const A = {
   'export-period': (d) => exportPeriod(d.p),
   'dismiss-rejected': (d) => store.dismissRejected(d.id),
   'config-ack': () => { store.configChanged = false; render(); },
+  'menu-editor': () => requireManager('edit the menu', (mgr, tok) => {
+    if (store.mode === 'server' && !tok) return toast('Editing the menu needs the server: connect first', 'err');
+    openMenuEditor(tok);
+  }),
+  'menu-cat': (d) => { ui.menuCat = d.id; renderModal(); },
+  'menu-edit': (d) => menuItemForm(itemById(d.id), false),
+  'menu-new': () => menuItemForm({}, true),
+  'menu-back': () => openMenuEditor(ui.menuTok),
+  'menu-save': () => menuSave(),
+  'mi-al': (d) => { const m = modalState; menuFormRead(m); const i = m.allergens.indexOf(d.k); if (i >= 0) m.allergens.splice(i, 1); else m.allergens.push(d.k); renderModal(); },
   'resolve-rejected': (d) => requireManager('sort out a payment', (mgr, tok) => promptBox('How was it sorted out?', 'For example: refunded on the card terminal', { okLabel: 'Save', onOk: (note) => { if (note.trim()) act('rejected.resolve', { rejectedId: d.id, note: note.trim(), approvedBy: mgr.id }, { approver: tok }); } })),
   'drawer-open': () => promptBox('Open cash drawer', 'Float (cash in the drawer at the start)', { value: '150,00', inputmode: 'decimal', okLabel: 'Open', onOk: (v) => act('drawer.open', { float: C.toCents(v) }) }),
   'drawer-close': () => promptBox('Close cash drawer', 'Count the cash in the drawer and enter the total', { inputmode: 'decimal', okLabel: 'Close drawer', onOk: (v) => { if (act('drawer.close', { counted: C.toCents(v) })) { const d = S().drawerLog.at(-1); toast(d.variance === 0 ? 'Drawer is exact' : `Difference ${eur(d.variance)}`, d.variance === 0 ? 'ok' : 'err'); } } }),

@@ -30,7 +30,8 @@ Last update: 5 Dec 2026 (v0.3.0, Satoshi, overnight sprint: see docs/platform-au
 
 ### Orders
 - [x] Create, edit and void orders (dine-in, takeout). Void needs a reason and a manager PIN.
-- [ ] Menu management screen (now: edit `data/config.json` on the server)
+- [x] Menu editor screen (v0.4): prices, names, allergens + chef check, hide/show, new dishes; manager only; saved on the server, live on every tablet, audit log `menu-changes.jsonl`
+- [ ] Menu editor: modifier groups and categories (still in config.json)
 - [x] Modifier system: nested modifiers, forced selections, price modifiers
 - [x] Course timing (drinks and starters go at once, later courses are held until "fire")
 - [x] Seat-based ordering

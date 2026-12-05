@@ -111,6 +111,7 @@ Rules for changes:
 - Tests:
   - `npm test`: 38 tests (core + server over HTTP).
   - `NODE_PATH=$(npm root -g) node test/e2e/browser.mjs [pilot]`: browser run, 15/15 and 10/10.
+- v0.4: menu editor (manager, server-side, live push, crash-safe), hidden dishes. `npm test` 40, browser 16/16.
 - v0.3.1: per-tablet keys, crash replay with the applied config, end-of-service archive and backup in the pilot, systemd unit, pilot runbook.
 - Every new event type also needs a line in `C.sessionNeeded` if it touches money, hours or manager rights, and a test in `test/core.test.js` or `test/server.test.js`.
 - The receipt says "GEEN GELDIG BTW-KASTICKET" while `fiscalMode` is `training`. Never change that to `certified` without real GKS certification.

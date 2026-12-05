@@ -331,3 +331,35 @@ test('kitchen-screen pilot: end of service archives the log and makes a backup',
   assert.equal(fs.readdirSync(bdir).filter((f) => f.startsWith('backup-')).length, 1);
   assert.deepEqual((await call('/api/state', { key: K })).body.state.orders, {});
 });
+
+test('menu editor over the API: manager only, saved, survives a restart, pushed live', async () => {
+  const dir = tmp();
+  const first = await start({ dataDir: dir, singleKey: 'restaurant-key-9' });
+  const K = 'restaurant-key-9';
+  const sam = (await first.call('/api/login', { key: K, method: 'POST', body: { pin: '9999' } })).body.token;
+  const ana = (await first.call('/api/login', { key: K, method: 'POST', body: { pin: '1111' } })).body.token;
+  const change = { op: 'item.update', id: 'karaage', fields: { price: 1250 } };
+  assert.equal((await first.call('/api/menu', { key: K, method: 'POST', body: { changes: [change], token: ana } })).status, 403);
+  const bad = await first.call('/api/menu', { key: K, method: 'POST', body: { changes: [{ op: 'item.update', id: 'karaage', fields: { price: -1 } }], token: sam } });
+  assert.equal(bad.status, 400);
+  const v0 = (await first.call('/api/config', { key: K })).body.configVersion;
+  // a line ordered before the change
+  const old = C.buildLine(baseConfig, baseConfig.menu.items.find((i) => i.id === 'karaage'), { lineId: 'MEN1' });
+  await first.call('/api/events', { key: K, method: 'POST', body: { events: [ev('order.open', { orderId: 'MEN', tableId: 3 }), ev('lines.add', { orderId: 'MEN', lines: [old] })] } });
+  const ok = await first.call('/api/menu', { key: K, method: 'POST', body: { changes: [change], token: sam } });
+  assert.equal(ok.status, 200); assert.notEqual(ok.body.configVersion, v0);
+  const cfg = (await first.call('/api/config', { key: K })).body;
+  assert.equal(cfg.menu.items.find((i) => i.id === 'karaage').price, 1250);
+  assert.equal(JSON.stringify(cfg).includes('"pin"'), false);
+  assert.ok(fs.readFileSync(path.join(dir, 'menu-changes.jsonl'), 'utf8').includes('"by":"sam"'));
+  // old price is refused now, new price accepted
+  const oldAgain = { ...old, lineId: 'MEN2' };
+  let r = await first.call('/api/events', { key: K, method: 'POST', body: { events: [ev('lines.add', { orderId: 'MEN', lines: [oldAgain] })] } });
+  assert.match(r.body.rejected[0].msg, /menu/);
+  // crash and restart: everything replays
+  first.app.server.close(); apps.splice(apps.indexOf(first.app), 1);
+  const second = await start({ dataDir: dir, singleKey: K });
+  const st = (await second.call('/api/state', { key: K })).body.state;
+  assert.deepEqual(st.orders.MEN.lines.map((l) => l.unit), [1100]);
+  assert.equal((await second.call('/api/config', { key: K })).body.menu.items.find((i) => i.id === 'karaage').price, 1250);
+});
