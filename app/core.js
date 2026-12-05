@@ -7,7 +7,7 @@
 //
 // Money is always integer cents. Menu prices INCLUDE VAT (Belgian consumer prices).
 
-export const VERSION = '0.2.0';
+export const VERSION = '0.3.0';
 
 // ---------- money ----------
 export const eur = (cents) => {
@@ -51,6 +51,116 @@ export function vatRate(config, orderType, vatClass) {
   const r = table[vatClass];
   if (typeof r !== 'number') throw new Error(`No VAT rate for ${orderType}/${vatClass}`);
   return r;
+}
+
+// ---------- menu: allergens ----------
+// The 14 allergens that EU Regulation 1169/2011 (Annex II) requires restaurants to declare.
+export const ALLERGENS = {
+  gluten: 'Gluten', crustaceans: 'Crustaceans', egg: 'Eggs', fish: 'Fish', peanuts: 'Peanuts',
+  soy: 'Soy', milk: 'Milk', nuts: 'Tree nuts', celery: 'Celery', mustard: 'Mustard',
+  sesame: 'Sesame', sulphites: 'Sulphites', lupin: 'Lupin', molluscs: 'Molluscs',
+};
+
+// ---------- cash rounding ----------
+// Belgium (since 1 Dec 2019): a cash total is rounded to the nearest 5 cents
+// (x1, x2 -> x0; x3, x4, x6, x7 -> x5; x8, x9 -> next x0). Card payments are not rounded.
+// VAT stays on the unrounded amount; the difference is recorded separately on the receipt.
+export const roundCash = (cents, step = 5) => (step > 1 ? Math.round(cents / step) * step : cents);
+
+// ---------- roles and permissions ----------
+export const ROLES = ['server', 'manager', 'admin', 'kitchen'];
+const KITCHEN_EVENTS = new Set(['ticket.bump', 'ticket.recall', 'item.soldout', 'clock.in', 'clock.out', 'break.start', 'break.end']);
+const MANAGER_EVENTS = new Set(['day.close', 'payment.refund']);
+const staffById = (config, id) => (config.staff || []).find((x) => x.id === id) || null;
+const isMgr = (st) => !!st && (st.role === 'manager' || st.role === 'admin');
+// True when the person who did the event, or the person who approved it with a PIN, is a manager.
+export const managerOnEvent = (config, e) => isMgr(staffById(config, e.staff)) || isMgr(staffById(config, e.approvedBy));
+
+// Runs before every handler, on every device and on the server, so a tablet cannot skip it.
+function authorize(s, e, c) {
+  if (!c.staff?.length) return; // no staff list configured: nothing to check against
+  const by = staffById(c, e.staff);
+  if (!by) throw new Error('Unknown staff member');
+  if (e.approvedBy != null && !staffById(c, e.approvedBy)) throw new Error('Unknown approver');
+  if (by.role === 'kitchen' && !KITCHEN_EVENTS.has(e.type)) throw new Error('Kitchen staff cannot do this');
+  if (MANAGER_EVENTS.has(e.type) && !managerOnEvent(c, e)) throw new Error('Needs a manager');
+}
+
+// ---------- validation ----------
+const ID_RE = /^[A-Za-z0-9._:-]{1,80}$/;
+const DEV_RE = /^[A-Za-z0-9_-]{1,32}$/;
+const isCents = (v) => Number.isInteger(v) && v >= 0 && v <= 1e9;
+
+// Shape check for an incoming event (the server runs this before the reducer).
+export function validateEvent(e) {
+  if (!e || typeof e !== 'object' || Array.isArray(e)) return 'Malformed event';
+  if (typeof e.id !== 'string' || !ID_RE.test(e.id)) return 'Bad event id';
+  if (typeof e.type !== 'string' || !H[e.type]) return 'Unknown event type';
+  if (typeof e.at !== 'string' || !Number.isFinite(Date.parse(e.at))) return 'Bad event time';
+  if (typeof e.device !== 'string' || !DEV_RE.test(e.device)) return 'Bad device name';
+  if (e.staff != null && typeof e.staff !== 'string') return 'Bad staff id';
+  return null;
+}
+
+// Check a restaurant config before a server or tablet uses it. Returns a list of problems.
+export function validateConfig(c) {
+  const p = [];
+  if (!c || typeof c !== 'object') return ['Config is not an object'];
+  if (!c.location?.id || !/^[a-z0-9-]{1,40}$/.test(c.location.id)) p.push('location.id must be lowercase letters, digits or -');
+  if (c.fiscalMode !== 'training' && c.fiscalMode !== 'certified') p.push('fiscalMode must be training or certified');
+  const classes = new Set();
+  for (const t of ['dinein', 'takeaway']) {
+    for (const [k, r] of Object.entries(c.vat?.[t] || {})) {
+      if (typeof r !== 'number' || r < 0 || r > 50) p.push(`vat.${t}.${k} is not a rate`);
+      classes.add(k);
+    }
+  }
+  if (!c.vat?.dinein) p.push('vat.dinein is missing');
+  const stations = new Set(Object.keys(c.stations || {}));
+  const ids = new Set(); const pins = new Set();
+  for (const st of c.staff || []) {
+    if (!st.id || ids.has(st.id)) p.push(`staff ${st.id}: missing or duplicate id`);
+    ids.add(st.id);
+    if (!ROLES.includes(st.role)) p.push(`staff ${st.id}: unknown role ${st.role}`);
+    if (!/^\d{4,8}$/.test(String(st.pin || ''))) p.push(`staff ${st.id}: PIN must be 4 to 8 digits`);
+    else if (pins.has(st.pin)) p.push(`staff ${st.id}: PIN is used twice`);
+    pins.add(st.pin);
+  }
+  const tids = new Set();
+  for (const t of c.tables || []) {
+    if (tids.has(t.id)) p.push(`table ${t.id}: duplicate`);
+    tids.add(t.id);
+    if (!c.zones?.[t.zone]) p.push(`table ${t.id}: unknown zone ${t.zone}`);
+  }
+  const groups = c.menu?.modifierGroups || {};
+  for (const [gid, g] of Object.entries(groups)) {
+    if ((g.min || 0) > (g.max ?? Infinity)) p.push(`group ${gid}: min is above max`);
+    for (const o of g.options || []) {
+      if (!Number.isInteger(o.price || 0)) p.push(`group ${gid} option ${o.id}: price must be in cents`);
+      for (const sg of o.groups || []) if (!groups[sg]) p.push(`group ${gid} option ${o.id}: unknown group ${sg}`);
+    }
+  }
+  const cats = new Set((c.menu?.categories || []).map((x) => x.id));
+  const iids = new Set();
+  for (const it of c.menu?.items || []) {
+    if (!it.id || iids.has(it.id)) p.push(`item ${it.id}: missing or duplicate id`);
+    iids.add(it.id);
+    if (!isCents(it.price)) p.push(`item ${it.id}: price must be whole cents`);
+    if (!classes.has(it.vat)) p.push(`item ${it.id}: unknown VAT class ${it.vat}`);
+    if (it.station && !stations.has(it.station)) p.push(`item ${it.id}: unknown station ${it.station}`);
+    if (cats.size && !cats.has(it.cat)) p.push(`item ${it.id}: unknown category ${it.cat}`);
+    for (const g of it.groups || []) if (!groups[g]) p.push(`item ${it.id}: unknown group ${g}`);
+    for (const a of it.allergens || []) if (!ALLERGENS[a]) p.push(`item ${it.id}: unknown allergen ${a}`);
+  }
+  if (c.cashRounding != null && ![1, 5, 10].includes(c.cashRounding)) p.push('cashRounding must be 1, 5 or 10');
+  return p;
+}
+
+// Hour of day in the restaurant's time zone (the same on every device, whatever its clock settings).
+const hourFmt = {};
+export function hourOf(at, tz = 'Europe/Brussels') {
+  const f = (hourFmt[tz] ||= new Intl.DateTimeFormat('en-GB', { timeZone: tz, hour: '2-digit', hourCycle: 'h23' }));
+  return Number(f.format(new Date(at)));
 }
 
 // ---------- modifiers ----------
@@ -105,13 +215,15 @@ export function modsLabel(menu, sel = []) {
 export function buildLine(config, item, { lineId, qty = 1, sel = [], seat = 0, course, note = '' }) {
   const errs = validateMods(config.menu, item.groups || [], sel);
   if (errs.length) throw new Error(errs.join('; '));
-  return {
+  const line = {
     lineId, itemId: item.id, name: item.name, qty,
     unit: item.price + modsPrice(config.menu, sel),
     mods: modsLabel(config.menu, sel), sel,
     vatClass: item.vat, station: item.station || 'kitchen',
     course: course ?? item.course ?? 1, seat, note,
   };
+  if (item.allergens?.length) line.allergens = [...item.allergens];
+  return line;
 }
 
 // ---------- SHA-256 (sync, small) for the receipt hash chain ----------
@@ -161,6 +273,7 @@ export function initialState(config) {
     drawers: {},         // device -> {float, openedAt, by}
     drawerLog: [],       // closed drawers of the current day
     voids: [],           // voided lines of the current day
+    refunds: [],         // refunds of the current day
     zReports: [],        // closed days (summary only)
     errors: [],          // rejected events (last 50)
   };
@@ -219,7 +332,10 @@ export function preparePayment(config, state, { orderId, device, method, tip = 0
     alloc = amt === t.due ? left : allocate(amt, left);
   }
   if (amt <= 0) throw new Error('Nothing to pay');
-  if (method === 'cash' && tendered && tendered < amt + tip) throw new Error('Cash given is less than the amount');
+  // Cash rounding applies to the amount the guest pays in cash when it settles the bill.
+  const rounding = method === 'cash' && amt === t.due ? roundCash(amt, config.cashRounding || 1) - amt : 0;
+  const toPay = amt + rounding + tip;
+  if (method === 'cash' && tendered && tendered < toPay) throw new Error('Cash given is less than the amount');
   const ch = state.chain[device] || { seq: 0, hash: '0'.repeat(64) };
   const seq = ch.seq + 1;
   const byRate = Object.entries(alloc).map(([r, g]) => ({ rate: Number(r), ...splitVat(g, Number(r)) })).sort((a, b) => a.rate - b.rate);
@@ -232,8 +348,44 @@ export function preparePayment(config, state, { orderId, device, method, tip = 0
     }).filter(Boolean) : order.lines.filter((l) => l.status !== 'void').map((l) => ({ name: l.name, mods: l.mods, qty: l.qty, unit: l.unit })),
     partial: amt < t.due, orderTotal: t.total, prevHash: ch.hash,
   };
+  if (rounding) receipt.rounding = rounding;
   receipt.hash = sha256(ch.hash + '|' + JSON.stringify({ ...receipt, prevHash: undefined }));
-  return { paymentId, orderId, method, amount: amt, tip, tendered, change: method === 'cash' && tendered ? tendered - amt - tip : 0, alloc, pick: pick || null, receipt };
+  return { paymentId, orderId, method, amount: amt, tip, tendered, change: method === 'cash' && tendered ? tendered - toPay : 0, rounding, alloc, pick: pick || null, receipt };
+}
+
+// Build a refund for a receipt of today. Refunds are new negative receipts in the same chain:
+// the original receipt is never changed. VAT is reversed per rate in proportion to what is left.
+export function prepareRefund(config, state, { receiptNo, amount, device, at, refundId, staff, approvedBy, method, reason }) {
+  const orig = state.receipts.find((r) => r.no === receiptNo && r.kind !== 'refund');
+  if (!orig) throw new Error('Receipt not found in today\'s receipts');
+  const left = refundableByRate(state, orig);
+  const max = Object.values(left).reduce((a, b) => a + b, 0);
+  const amt = amount ?? max;
+  if (!Number.isInteger(amt) || amt <= 0) throw new Error('Nothing to refund');
+  if (amt > max) throw new Error('More than what is left to refund on this receipt');
+  const alloc = amt === max ? left : allocate(amt, left);
+  const ch = state.chain[device] || { seq: 0, hash: '0'.repeat(64) };
+  const seq = ch.seq + 1;
+  const byRate = Object.entries(alloc).map(([r, g]) => {
+    const x = splitVat(g, Number(r));
+    return { rate: Number(r), net: -x.net, vat: -x.vat, gross: -x.gross };
+  }).sort((a, b) => a.rate - b.rate);
+  const receipt = {
+    no: `${device}-${String(seq).padStart(6, '0')}`, seq, device, at, orderId: orig.orderId,
+    table: orig.table, type: orig.type, staff, method: method || orig.method, amount: -amt, tip: 0,
+    byRate, lines: [], kind: 'refund', refundOf: orig.no, reason, approvedBy: approvedBy || null, prevHash: ch.hash,
+  };
+  receipt.hash = sha256(ch.hash + '|' + JSON.stringify({ ...receipt, prevHash: undefined }));
+  return { refundId, receiptNo, amount: amt, alloc, method: receipt.method, reason, approvedBy: approvedBy || null, receipt };
+}
+
+// What is still refundable on a receipt, per VAT rate (cents).
+export function refundableByRate(state, orig) {
+  const left = {};
+  for (const b of orig.byRate) left[b.rate] = (left[b.rate] || 0) + b.gross;
+  for (const f of state.refunds || []) if (f.receiptNo === orig.no) for (const [r, g] of Object.entries(f.alloc)) left[r] -= g;
+  for (const r of Object.keys(left)) if (left[r] <= 0) delete left[r];
+  return left;
 }
 
 // Verify a device's receipt chain (audit).
@@ -278,14 +430,18 @@ const openOrder = (s, id) => {
   return o;
 };
 
-H['order.covers'] = (s, e) => { openOrder(s, e.orderId).covers = e.covers; };
+H['order.covers'] = (s, e) => {
+  if (!Number.isInteger(e.covers) || e.covers < 0 || e.covers > 500) throw new Error('Bad number of guests');
+  openOrder(s, e.orderId).covers = e.covers;
+};
 
 H['lines.add'] = (s, e, c) => {
   const o = openOrder(s, e.orderId);
   for (const l of e.lines) {
     if (o.lines.some((x) => x.lineId === l.lineId)) continue;
     if (s.soldOut[l.itemId]) throw new Error(`${l.name} is sold out`);
-    if (!(l.qty > 0) || !Number.isInteger(l.unit)) throw new Error('Bad line');
+    if (!Number.isInteger(l.qty) || l.qty <= 0 || l.qty > 999 || !isCents(l.unit)) throw new Error('Bad line');
+    if (typeof l.lineId !== 'string' || !ID_RE.test(l.lineId)) throw new Error('Bad line id');
     vatRate(c, o.type, l.vatClass); // throws if unknown
     o.lines.push({ ...l, status: 'pending', paidQty: 0, addedAt: e.at, by: e.staff });
   }
@@ -305,7 +461,7 @@ H['line.update'] = (s, e) => {
   if (e.note !== undefined) l.note = e.note;
 };
 
-H['line.void'] = (s, e) => {
+H['line.void'] = (s, e, c) => {
   const o = openOrder(s, e.orderId);
   const l = o.lines.find((x) => x.lineId === e.lineId);
   if (!l) throw new Error('Unknown line');
@@ -313,6 +469,7 @@ H['line.void'] = (s, e) => {
   if (l.paidQty > 0) throw new Error('Line already paid');
   if (!e.reason) throw new Error('A reason is needed to void');
   if (l.status === 'pending') { o.lines = o.lines.filter((x) => x !== l); return; }
+  if (c.staff?.length && !managerOnEvent(c, e)) throw new Error('Voiding a sent item needs a manager');
   l.status = 'void';
   s.voids.push({ at: e.at, orderId: o.id, table: o.tableId, name: l.name, qty: l.qty, amount: l.unit * l.qty, reason: e.reason, by: e.staff, approvedBy: e.approvedBy || null });
   for (const t of Object.values(s.tickets)) {
@@ -397,6 +554,11 @@ H['payment.add'] = (s, e, c) => {
   const o = openOrder(s, e.orderId);
   if (o.payments.some((p) => p.paymentId === e.paymentId)) return;
   const r = e.receipt;
+  if (!r || typeof r !== 'object' || r.device !== e.device) throw new Error('Receipt does not belong to this device');
+  if (!Number.isInteger(e.amount) || e.amount <= 0 || !isCents(e.tip || 0)) throw new Error('Bad amount');
+  if (!['cash', 'card', 'qr'].includes(e.method)) throw new Error('Unknown payment method');
+  if (r.amount !== e.amount || r.orderId !== o.id || (r.rounding || 0) !== (e.rounding || 0)) throw new Error('Receipt does not match the payment');
+  if (Math.abs(e.rounding || 0) > 4 || (e.rounding && e.method !== 'cash')) throw new Error('Bad rounding');
   const ch = s.chain[r.device] || { seq: 0, hash: '0'.repeat(64) };
   if (r.seq !== ch.seq + 1 || r.prevHash !== ch.hash) throw new Error(`Receipt chain mismatch on ${r.device}`);
   const t = orderTotals(c, o);
@@ -408,10 +570,35 @@ H['payment.add'] = (s, e, c) => {
       if (l) l.paidQty = Math.min(l.qty, (l.paidQty || 0) + q);
     }
   }
-  o.payments.push({ paymentId: e.paymentId, method: e.method, amount: e.amount, tip: e.tip || 0, tendered: e.tendered || 0, change: e.change || 0, alloc: e.alloc, pick: e.pick || null, at: e.at, by: e.staff, receiptNo: r.no });
+  o.payments.push({ paymentId: e.paymentId, method: e.method, amount: e.amount, tip: e.tip || 0, tendered: e.tendered || 0, change: e.change || 0, rounding: e.rounding || 0, alloc: e.alloc, pick: e.pick || null, at: e.at, by: e.staff, receiptNo: r.no });
   s.chain[r.device] = { seq: r.seq, hash: r.hash };
   s.receipts.push(r);
   if (t.due - e.amount <= 0) closeOrder(s, o, e.at);
+};
+
+H['payment.refund'] = (s, e) => {
+  if ((s.refunds || []).some((f) => f.refundId === e.refundId)) return;
+  if (!e.reason || typeof e.reason !== 'string') throw new Error('A reason is needed for a refund');
+  if (!['cash', 'card', 'qr'].includes(e.method)) throw new Error('Unknown payment method');
+  const orig = s.receipts.find((r) => r.no === e.receiptNo && r.kind !== 'refund');
+  if (!orig) throw new Error('Receipt not found in today\'s receipts');
+  const left = refundableByRate(s, orig);
+  if (!Number.isInteger(e.amount) || e.amount <= 0) throw new Error('Bad amount');
+  let sum = 0;
+  for (const [r, g] of Object.entries(e.alloc || {})) {
+    if (!Number.isInteger(g) || g < 0 || g > (left[r] || 0)) throw new Error('More than what is left to refund on this receipt');
+    sum += g;
+  }
+  if (sum !== e.amount) throw new Error('Refund split does not add up');
+  const r = e.receipt;
+  if (!r || r.kind !== 'refund' || r.device !== e.device || r.amount !== -e.amount || r.refundOf !== orig.no) throw new Error('Receipt does not match the refund');
+  const ch = s.chain[r.device] || { seq: 0, hash: '0'.repeat(64) };
+  if (r.seq !== ch.seq + 1 || r.prevHash !== ch.hash) throw new Error(`Receipt chain mismatch on ${r.device}`);
+  (s.refunds ||= []).push({ refundId: e.refundId, receiptNo: orig.no, orderId: orig.orderId, amount: e.amount, alloc: e.alloc, method: e.method, reason: e.reason, by: e.staff, approvedBy: e.approvedBy || null, at: e.at, refundNo: r.no });
+  s.chain[r.device] = { seq: r.seq, hash: r.hash };
+  s.receipts.push(r);
+  const o = s.orders[orig.orderId];
+  if (o) o.refunded = (o.refunded || 0) + e.amount;
 };
 
 function closeOrder(s, o, at) {
@@ -450,10 +637,12 @@ H['clock.out'] = (s, e) => {
 
 H['drawer.open'] = (s, e) => {
   if (s.drawers[e.device]) throw new Error('Drawer already open');
+  if (!isCents(e.float)) throw new Error('Bad float amount');
   s.drawers[e.device] = { float: e.float, openedAt: e.at, by: e.staff };
 };
 H['drawer.close'] = (s, e) => {
   const d = s.drawers[e.device]; if (!d) throw new Error('Drawer not open');
+  if (!isCents(e.counted)) throw new Error('Bad counted amount');
   const cash = cashTaken(s, e.device, d.openedAt);
   const expected = d.float + cash;
   s.drawerLog.push({ device: e.device, float: d.float, openedAt: d.openedAt, closedAt: e.at, cashSales: cash, expected, counted: e.counted, variance: e.counted - expected, by: e.staff });
@@ -462,7 +651,7 @@ H['drawer.close'] = (s, e) => {
 
 export function cashTaken(s, device, since) {
   let c = 0;
-  for (const r of s.receipts) if (r.device === device && r.method === 'cash' && r.at >= since) c += r.amount + (r.tip || 0);
+  for (const r of s.receipts) if (r.device === device && r.method === 'cash' && r.at >= since) c += r.amount + (r.tip || 0) + (r.rounding || 0);
   return c;
 }
 
@@ -475,7 +664,7 @@ H['day.close'] = (s, e, c) => {
   z.zNo = s.day.no; z.closedAt = e.at; z.closedBy = e.staff;
   s.zReports.push(z);
   s.day = { no: s.day.no + 1, openedAt: null };
-  s.orders = {}; s.tickets = {}; s.receipts = []; s.voids = []; s.clockLog = []; s.drawerLog = [];
+  s.orders = {}; s.tickets = {}; s.receipts = []; s.voids = []; s.refunds = []; s.clockLog = []; s.drawerLog = [];
   for (const t of Object.values(s.tables)) { t.orderId = null; t.reserved = false; }
 };
 
@@ -484,6 +673,7 @@ export function apply(config, state, event) {
   if (!h) return state;
   const next = clone(state);
   try {
+    authorize(next, event, config);
     h(next, event, config);
     return next;
   } catch (err) {
@@ -497,6 +687,7 @@ export function check(config, state, event) {
   const h = H[event.type];
   if (!h) throw new Error('Unknown event ' + event.type);
   const next = clone(state);
+  authorize(next, event, config);
   h(next, event, config);
   return next;
 }
@@ -515,16 +706,18 @@ export function tableStatus(state, tableId) {
 export function buildReport(config, state) {
   const receipts = state.receipts;
   const byRate = {}; const byMethod = {}; const hourly = {}; const perStaff = {};
-  let gross = 0; let tips = 0;
+  let gross = 0; let tips = 0; let rounding = 0; let refundCount = 0; let refundAmount = 0;
+  const tz = config.location?.tz || 'Europe/Brussels';
   for (const r of receipts) {
-    gross += r.amount; tips += r.tip || 0;
+    gross += r.amount; tips += r.tip || 0; rounding += r.rounding || 0;
+    if (r.kind === 'refund') { refundCount++; refundAmount += -r.amount; }
     for (const b of r.byRate) {
       const x = (byRate[b.rate] ||= { rate: b.rate, net: 0, vat: 0, gross: 0 });
       x.net += b.net; x.vat += b.vat; x.gross += b.gross;
     }
     const m = (byMethod[r.method] ||= { method: r.method, count: 0, amount: 0, tips: 0 });
     m.count++; m.amount += r.amount; m.tips += r.tip || 0;
-    const h = new Date(r.at).getHours();
+    const h = hourOf(r.at, tz);
     hourly[h] = (hourly[h] || 0) + r.amount;
     const p = (perStaff[r.staff] ||= { staff: r.staff, receipts: 0, amount: 0, tips: 0 });
     p.receipts++; p.amount += r.amount; p.tips += r.tip || 0;
@@ -545,8 +738,39 @@ export function buildReport(config, state) {
     byMethod: Object.values(byMethod), orders: orders.length, covers,
     avgPerCover: covers ? Math.round(gross / covers) : 0, avgPerOrder: orders.length ? Math.round(gross / orders.length) : 0,
     voids: { count: state.voids.length, amount: voidAmount }, hourly,
+    refunds: { count: refundCount, amount: refundAmount }, rounding,
     topItems: Object.values(items).sort((a, b) => b.amount - a.amount).slice(0, 10),
     perStaff: Object.values(perStaff), drawers: state.drawerLog, shifts: state.clockLog,
     chainProblems: verifyChain(receipts),
   };
+}
+
+// Add up several Z-reports (a week, a month) into one period report. Top items are merged from
+// each day's top 10, so a dish that never made a daily top 10 is missing: treat it as indicative.
+export function mergeReports(zs) {
+  const out = { days: zs.length, fromZ: null, toZ: null, from: null, to: null, receipts: 0, gross: 0, tips: 0, rounding: 0, orders: 0, covers: 0,
+    byRate: [], byMethod: [], voids: { count: 0, amount: 0 }, refunds: { count: 0, amount: 0 }, hourly: {}, topItems: [], perStaff: [], perDay: [], chainProblems: [] };
+  const rates = {}; const methods = {}; const items = {}; const staff = {};
+  for (const z of [...zs].sort((a, b) => a.zNo - b.zNo)) {
+    out.fromZ ??= z.zNo; out.toZ = z.zNo; out.from ??= z.openedAt; out.to = z.closedAt;
+    out.receipts += z.receipts; out.gross += z.gross; out.tips += z.tips; out.rounding += z.rounding || 0;
+    out.orders += z.orders; out.covers += z.covers;
+    out.voids.count += z.voids?.count || 0; out.voids.amount += z.voids?.amount || 0;
+    out.refunds.count += z.refunds?.count || 0; out.refunds.amount += z.refunds?.amount || 0;
+    for (const b of z.byRate || []) { const x = (rates[b.rate] ||= { rate: b.rate, net: 0, vat: 0, gross: 0 }); x.net += b.net; x.vat += b.vat; x.gross += b.gross; }
+    for (const m of z.byMethod || []) { const x = (methods[m.method] ||= { method: m.method, count: 0, amount: 0, tips: 0 }); x.count += m.count; x.amount += m.amount; x.tips += m.tips; }
+    for (const [h, v] of Object.entries(z.hourly || {})) out.hourly[h] = (out.hourly[h] || 0) + v;
+    for (const i of z.topItems || []) { const x = (items[i.name] ||= { name: i.name, qty: 0, amount: 0 }); x.qty += i.qty; x.amount += i.amount; }
+    for (const p of z.perStaff || []) { const x = (staff[p.staff] ||= { staff: p.staff, receipts: 0, amount: 0, tips: 0 }); x.receipts += p.receipts; x.amount += p.amount; x.tips += p.tips; }
+    out.perDay.push({ zNo: z.zNo, closedAt: z.closedAt, gross: z.gross, orders: z.orders, covers: z.covers });
+    for (const c of z.chainProblems || []) out.chainProblems.push(`Z${z.zNo}: ${c}`);
+  }
+  out.byRate = Object.values(rates).sort((a, b) => a.rate - b.rate);
+  out.byMethod = Object.values(methods);
+  out.topItems = Object.values(items).sort((a, b) => b.amount - a.amount).slice(0, 15);
+  out.perStaff = Object.values(staff);
+  out.avgPerCover = out.covers ? Math.round(out.gross / out.covers) : 0;
+  out.avgPerOrder = out.orders ? Math.round(out.gross / out.orders) : 0;
+  out.avgPerDay = out.days ? Math.round(out.gross / out.days) : 0;
+  return out;
 }
