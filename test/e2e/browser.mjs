@@ -33,6 +33,7 @@ const ctx = await browser.newContext({ viewport: { width: 1280, height: 860 } })
 const errors = [];
 ctx.setDefaultTimeout(8000);
 const pos = await ctx.newPage();
+if (process.env.DEBUG) { pos.on('framenavigated', (f) => { if (f === pos.mainFrame()) console.log('NAV', f.url()); }); pos.on('console', (m) => console.log('CONSOLE', m.type(), m.text().slice(0, 200))); }
 pos.on('pageerror', (e) => { errors.push(e.message); if (process.env.DEBUG) console.log('PAGEERROR', e.stack); });
 pos.on('console', (m) => { if (m.type() === 'error' && !/fonts|favicon|Failed to load resource/.test(m.text())) errors.push(m.text()); });
 const shot = (p, n) => p.screenshot({ path: path.join(dir, n + '.png') });
@@ -155,6 +156,22 @@ if (!PILOT) {
     catch (e) { throw new Error('sync shows: ' + (await pos.textContent('#sync')) + ' / ' + (await pos.evaluate(() => localStorage.getItem('tf.outbox')))); }
     const st = app.reg.tenants.get('default').state;
     if (!Object.values(st.orders).some((o) => o.tableId === 3)) throw new Error('not on server');
+  });
+  await step('manager links this tablet with its own key; it keeps syncing; the key can be listed', async () => {
+    // both pages share this origin's storage and the kitchen page set kdsMode: undo that for the till page
+    await pos.evaluate(() => localStorage.setItem('tf.kdsMode', 'false'));
+    await act(pos, 'tab', '[data-tab="settings"]');
+    await act(pos, 'link-device');
+    await pin(pos, '9999');
+    await pos.waitForFunction(() => (localStorage.getItem('tf.key') || '').includes('dev_'));
+    await pos.waitForTimeout(2500);
+    try { await pos.waitForSelector('#lock.open .pinpad', { timeout: 15000 }); } catch { throw new Error('after reload: ' + (await pos.evaluate(() => document.body.innerHTML.slice(0, 600) + ' | lock=' + document.getElementById('lock')?.className))); }
+    await pin(pos, '9999');
+    await pos.waitForFunction(() => document.querySelector('#sync').textContent.includes('Synced'), null, { timeout: 15000 });
+    await act(pos, 'tab', '[data-tab="settings"]');
+    await act(pos, 'list-devices');
+    await pos.waitForFunction(() => document.querySelector('#modal-card')?.textContent.includes('(this tablet)'));
+    await act(pos, 'modal-close');
   });
 } else {
   await step('pilot: no Reports or Staff tab, no Pay button', async () => {

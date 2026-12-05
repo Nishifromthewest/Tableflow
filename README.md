@@ -6,7 +6,7 @@ An offline-first restaurant POS, kitchen display and day-report system for table
 ```
 TF_KEY=<long random key> node server/server.js     # then open http://<server-ip>:8080/?key=<key> once on every tablet
 TF_ALLOW_OPEN=1 node server/server.js              # test on your own computer only (no key)
-npm test                                           # 33 tests: core rules + the server over real HTTP
+npm test                                           # 38 tests: core rules + the server over real HTTP
 NODE_PATH=$(npm root -g) node test/e2e/browser.mjs [pilot]   # browser run (needs Playwright + Chromium)
 ```
 Demo PINs: Ana 1111, Marc 2222, Sam (manager) 9999, Kitchen 0000. Change them before any real use:
@@ -14,6 +14,8 @@ Demo PINs: Ana 1111, Marc 2222, Sam (manager) 9999, Kitchen 0000. Change them be
 
 - **Several restaurants on one server:** `node server/tenant.js add <id> "<name>" [config.json]` prints that restaurant's key once. Each restaurant gets its own folder (`data/tenants/<id>/`). The key decides which restaurant a tablet sees. See `docs/adr-002-tenancy.md`.
 - **Backup:** with `TF_BACKUP_DIR=/mnt/usb/tableflow` set, the server copies the whole data folder there after every Z. You can also run `node server/backup.js` from cron. Point it at a disk or share that is not inside the server, so a copy is off the machine.
+- **Tablets with their own key:** a manager links each tablet in Settings. Lost tablets are revoked there. Set `"requireDeviceTokens": true` to make it compulsory.
+- **Deploy:** `deploy/tableflow.service` (systemd) and `docs/pilot-runbook.md`.
 - **Kitchen-screen pilot:** set `"pilotMode": "kds-only"` in the config when a certified till takes the money. TableFlow then refuses payments, cash drawers, hours and Z-reports, and shows "Paid on main till" and "End service" instead.
 
 Without the server you can also open `app/` from any static host. In that mode one tablet works on its own and the data stays on that device (demo).

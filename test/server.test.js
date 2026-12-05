@@ -241,3 +241,93 @@ test('backup: every Z copies the data folder elsewhere; manual backup needs a ma
   for (let i = 0; i < 4; i++) backup(data, bdir, { keep: 2, now: new Date(Date.UTC(2027, 0, 1, 0, i)) });
   assert.equal(fs.readdirSync(bdir).filter((f) => f.startsWith('backup-')).length, 2);
 });
+
+test('a menu change between a crash and the restart does not lose the day (replay with the old config)', async () => {
+  const dir = tmp();
+  const cfg = JSON.parse(JSON.stringify(baseConfig));
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify(cfg));
+  const first = await start({ dataDir: dir, singleKey: 'restaurant-key-6' });
+  const K = 'restaurant-key-6';
+  const line = C.buildLine(cfg, cfg.menu.items.find((i) => i.id === 'karaage'), { lineId: 'CRASH1' });
+  await first.call('/api/events', { key: K, method: 'POST', body: { events: [ev('order.open', { orderId: 'CR', tableId: 1 }), ev('lines.add', { orderId: 'CR', lines: [line] })] } });
+  // "crash": close the HTTP server without the normal shutdown snapshot, so the log has to be replayed
+  first.app.server.close(); apps.splice(apps.indexOf(first.app), 1);
+  // the owner raises the price and adds a table before the server comes back
+  cfg.menu.items.find((i) => i.id === 'karaage').price += 100;
+  cfg.tables.push({ id: 99, zone: cfg.tables[0].zone, seats: 2 });
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify(cfg));
+  const second = await start({ dataDir: dir, singleKey: K });
+  const st = (await second.call('/api/state', { key: K })).body.state;
+  assert.equal(st.orders.CR.lines.length, 1, 'the line ordered before the crash is still there');
+  assert.equal(st.orders.CR.lines[0].unit, line.unit, 'at the price it had');
+  assert.ok(st.tables[99], 'the new table exists');
+  const pub = (await second.call('/api/config', { key: K })).body;
+  assert.equal(pub.menu.items.find((i) => i.id === 'karaage').price, line.unit + 100);
+  assert.ok(pub.configVersion);
+  // new orders use the new price
+  const l2 = C.buildLine(cfg, cfg.menu.items.find((i) => i.id === 'karaage'), { lineId: 'CRASH2' });
+  const r = await second.call('/api/events', { key: K, method: 'POST', body: { events: [ev('lines.add', { orderId: 'CR', lines: [l2] })] } });
+  assert.deepEqual(r.body.rejected, []);
+  // and a third start (no change) is stable
+  await second.app.close(); apps.splice(apps.indexOf(second.app), 1);
+  const third = await start({ dataDir: dir, singleKey: K });
+  assert.equal((await third.call('/api/state', { key: K })).body.state.orders.CR.lines.length, 2);
+});
+
+test('tablets with their own key: linked by a manager, bound to one device name, revocable', async () => {
+  const dir = tmp();
+  const cfg = JSON.parse(JSON.stringify(baseConfig)); cfg.requireDeviceTokens = true;
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify(cfg));
+  const { call } = await start({ dataDir: dir, singleKey: 'restaurant-key-7' });
+  const K = 'restaurant-key-7';
+  const sam = (await call('/api/login', { key: K, method: 'POST', body: { pin: '9999' } })).body.token;
+  const ana = (await call('/api/login', { key: K, method: 'POST', body: { pin: '1111' } })).body.token;
+  // the restaurant key alone may only sign in and link tablets
+  assert.equal((await call('/api/state', { key: K })).status, 403);
+  assert.equal((await call('/api/events', { key: K, method: 'POST', body: { events: [] } })).status, 403);
+  assert.equal((await call('/api/devices/enroll', { key: K, method: 'POST', body: { device: 'POS1', token: ana } })).status, 403, 'a server cannot link tablets');
+  const en = (await call('/api/devices/enroll', { key: K, method: 'POST', body: { device: 'POS1', token: sam } })).body;
+  assert.ok(en.deviceToken.startsWith('dev_'));
+  assert.equal((await call('/api/devices/enroll', { key: K, method: 'POST', body: { device: 'POS1', token: sam } })).status, 400, 'one key per device name');
+  const D = en.deviceToken;
+  assert.equal((await call('/api/state', { key: D })).status, 200);
+  // events must come from the device the key belongs to
+  let r = await call('/api/events', { key: D, method: 'POST', body: { events: [ev('order.open', { orderId: 'DV1', tableId: 1, device: 'POS2' })] } });
+  assert.match(r.body.rejected[0].msg, /another device/);
+  r = await call('/api/events', { key: D, method: 'POST', body: { events: [ev('order.open', { orderId: 'DV1', tableId: 1, device: 'POS1' })] } });
+  assert.deepEqual(r.body.rejected, []);
+  const list = (await call('/api/devices/list', { key: D, method: 'POST', body: { token: sam } })).body;
+  assert.equal(list.devices.length, 1); assert.equal(list.you, 'POS1');
+  assert.equal(JSON.stringify(list).includes(D), false, 'keys are never listed');
+  // lost tablet: revoke, and its key stops working at once
+  assert.equal((await call('/api/devices/revoke', { key: K, method: 'POST', body: { device: 'POS1', token: sam } })).body.revoked, 1);
+  assert.equal((await call('/api/state', { key: D })).status, 401);
+  // a device key of restaurant A never opens restaurant B
+  assert.equal(fs.readFileSync(path.join(dir, 'devices.json'), 'utf8').includes(D), false, 'only the hash is stored');
+});
+
+test('a tablet key of one restaurant does not open another', async () => {
+  const { call } = await start({ dataDir: twoTenants() });
+  const A = 'alpha-key-123456'; const B = 'beta-key-1234567';
+  const sam = (await call('/api/login', { key: A, method: 'POST', body: { pin: '9999' } })).body.token;
+  const D = (await call('/api/devices/enroll', { key: A, method: 'POST', body: { device: 'POS1', token: sam } })).body.deviceToken;
+  assert.equal((await call('/api/config', { key: D })).body.location.id, 'alpha');
+  // a manager session of Alpha is worthless at Beta
+  assert.equal((await call('/api/devices/enroll', { key: B, method: 'POST', body: { device: 'POS9', token: sam } })).status, 403);
+});
+
+test('kitchen-screen pilot: end of service archives the log and makes a backup', async () => {
+  const dir = tmp(); const bdir = tmp();
+  const cfg = JSON.parse(JSON.stringify(baseConfig)); cfg.pilotMode = 'kds-only';
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify(cfg));
+  const { call } = await start({ dataDir: dir, singleKey: 'restaurant-key-8', backupDir: bdir });
+  const K = 'restaurant-key-8';
+  const sam = (await call('/api/login', { key: K, method: 'POST', body: { pin: '9999' } })).body.token;
+  const line = C.buildLine(cfg, cfg.menu.items.find((i) => i.id === 'miso'), { lineId: 'SE1' });
+  const r = await call('/api/events', { key: K, method: 'POST', body: { events: [ev('order.open', { orderId: 'SE', tableId: 1 }), ev('lines.add', { orderId: 'SE', lines: [line] }), ev('order.send', { orderId: 'SE' }), ev('order.close', { orderId: 'SE' }), ev('service.end', { staff: 'sam', auth: { staff: sam } })] } });
+  assert.deepEqual(r.body.rejected, []);
+  assert.ok(fs.readdirSync(path.join(dir, 'archive')).some((f) => f.startsWith('events-service-')));
+  assert.equal(fs.existsSync(path.join(dir, 'events.jsonl')), false);
+  assert.equal(fs.readdirSync(bdir).filter((f) => f.startsWith('backup-')).length, 1);
+  assert.deepEqual((await call('/api/state', { key: K })).body.state.orders, {});
+});

@@ -611,7 +611,8 @@ function renderSettings() {
     <div class="card"><div class="h-label">Sync</div>
       <div class="muted">${store.mode === 'server' ? `Connected to the TableFlow server · ${store.online ? 'online' : 'offline'} · ${store.outbox.length} waiting · event ${store.base.seq}` : 'This device works on its own (no server). Data stays on this tablet.'}</div>
       <div class="row wrap" style="margin-top:10px">${store.mode === 'server' ? '<button class="btn sm" data-act="mode-local">Work without server</button>' : '<button class="btn sm" data-act="mode-server">Look for server</button>'}
-      <button class="btn sm" data-act="set-key">Server key</button></div></div></div>
+      <button class="btn sm" data-act="set-key">Server key</button>
+      ${store.mode === 'server' ? (LS.get('deviceLinked', false) ? '<span class="dim" style="font-size:12px">Linked with its own key</span>' : '<button class="btn sm primary" data-act="link-device">Link this tablet (manager)</button>') + '<button class="btn sm" data-act="list-devices">Linked tablets</button>' : ''}</div></div></div>
     <div class="grid2"><div class="card"><div class="h-label">Printers</div><div class="muted" style="font-size:13px">Set printer addresses on the server in data/printers.json. Test each one here.</div>
       <div class="opts" style="margin-top:10px">${[...Object.keys(c.stations), 'receipt'].map((k) => `<button class="opt" data-act="print-test" data-t="${k}">${esc(c.stations[k] || 'Receipt')}</button>`).join('')}</div></div>
     <div class="card"><div class="h-label">Data</div><div class="row wrap"><button class="btn sm" data-act="export-all">Export everything (JSON)</button><button class="btn sm red" data-act="reset-device">Reset this device</button></div>
@@ -626,6 +627,9 @@ function renderSettings() {
 function alertsHtml() {
   if (!ui.user && !ui.kdsMode) return '';
   const out = [];
+  if (store.needsLink) out.push('<div class="warn"><span class="grow"><b>This tablet is not linked yet.</b> A manager links it once in Settings. Until then nothing is saved on the server.</span><button class="btn sm" data-act="tab" data-tab="settings">Settings</button></div>');
+  if (store.authProblem) out.push('<div class="warn"><span class="grow"><b>The server refused this tablet\'s key.</b> It may have been revoked. A manager can link it again in Settings.</span></div>');
+  if (store.configChanged) out.push('<div class="note"><span class="grow">The menu or settings changed on the server and were loaded.</span><button class="btn sm ghost" data-act="config-ack">OK</button></div>');
   for (const x of (S().rejectedPayments || []).filter((r) => !r.resolved)) {
     out.push(`<div class="warn"><span class="grow"><b>Payment not accepted:</b> ${eur(x.amount || 0)} ${esc(x.method || '')} on ${esc(x.device)} by ${esc(staffName(x.staff))} at ${hm(x.at)}. ${esc(x.msg)}. Refund the guest or charge the right bill again.</span>
       <button class="btn sm" data-act="resolve-rejected" data-id="${esc(x.id)}">Mark sorted out</button></div>`);
@@ -750,13 +754,29 @@ const A = {
   'view-period': (d) => { ui.reportView = d.p; render(); },
   'export-period': (d) => exportPeriod(d.p),
   'dismiss-rejected': (d) => store.dismissRejected(d.id),
+  'config-ack': () => { store.configChanged = false; render(); },
   'resolve-rejected': (d) => requireManager('sort out a payment', (mgr, tok) => promptBox('How was it sorted out?', 'For example: refunded on the card terminal', { okLabel: 'Save', onOk: (note) => { if (note.trim()) act('rejected.resolve', { rejectedId: d.id, note: note.trim(), approvedBy: mgr.id }, { approver: tok }); } })),
   'drawer-open': () => promptBox('Open cash drawer', 'Float (cash in the drawer at the start)', { value: '150,00', inputmode: 'decimal', okLabel: 'Open', onOk: (v) => act('drawer.open', { float: C.toCents(v) }) }),
   'drawer-close': () => promptBox('Close cash drawer', 'Count the cash in the drawer and enter the total', { inputmode: 'decimal', okLabel: 'Close drawer', onOk: (v) => { if (act('drawer.close', { counted: C.toCents(v) })) { const d = S().drawerLog.at(-1); toast(d.variance === 0 ? 'Drawer is exact' : `Difference ${eur(d.variance)}`, d.variance === 0 ? 'ok' : 'err'); } } }),
-  'dev-rename': () => { const v = $('dev-name').value.trim().toUpperCase().replace(/[^A-Z0-9]/g, ''); if (!v) return; if (S().chain[device]?.seq) return toast('This device already made receipts: keep its name', 'err'); LS.set('device', v); location.reload(); },
+  'dev-rename': () => { const v = $('dev-name').value.trim().toUpperCase().replace(/[^A-Z0-9]/g, ''); if (!v) return; if (S().chain[device]?.seq) return toast('This device already made receipts: keep its name', 'err'); if (LS.get('deviceLinked', false)) return toast('This tablet is linked under its name: keep it', 'err'); LS.set('device', v); location.reload(); },
   'kds-mode': (d, el) => { LS.set('kdsMode', el.checked); location.reload(); },
   'mode-local': () => confirmBox('Work without the server?', 'Only do this if there is no TableFlow server. Waiting events stay on this device.', 'Switch', () => store.setMode('local'), true),
   'mode-server': () => store.setMode('auto'),
+  'link-device': () => requireManager('link this tablet', async (mgr, tok) => {
+    if (!tok) return toast('Linking needs the server: connect first', 'err');
+    try { await store.linkDevice(device, tok); toast('Tablet linked with its own key', 'ok'); setTimeout(() => location.reload(), 600); } catch (err) { toast(err.message, 'err'); }
+  }),
+  'list-devices': () => requireManager('see linked tablets', async (mgr, tok) => {
+    if (!tok) return toast('Needs the server: connect first', 'err');
+    try {
+      const { devices, you } = await store.listDevices(tok);
+      openModal(() => `<div class="modal-title">Linked tablets</div><div class="modal-sub">Revoke a tablet that is lost or replaced. Its key stops working at once.</div>
+        <table class="t">${devices.map((d) => `<tr><td><b>${esc(d.device)}</b>${d.device === you ? ' <span class="dim">(this tablet)</span>' : ''}</td><td class="dim">${new Date(d.enrolledAt).toLocaleDateString('nl-BE')} · ${esc(staffName(d.by))}</td>
+          <td class="n">${d.revokedAt ? '<span class="dim">revoked</span>' : `<button class="btn sm red" data-act="revoke-device" data-d="${esc(d.device)}">Revoke</button>`}</td></tr>`).join('') || '<tr><td class="dim">No linked tablets yet</td></tr>'}</table>
+        <div class="row" style="margin-top:14px"><button class="btn grow" data-act="modal-close">Close</button></div>`, { tok });
+    } catch (err) { toast(err.message, 'err'); }
+  }),
+  'revoke-device': async (d) => { const tok = modalState?.tok; try { await store.revokeDevice(d.d, tok); toast(`${d.d} revoked`, 'ok'); closeModal(); } catch (err) { toast(err.message, 'err'); } },
   'set-key': () => promptBox('Server key', 'Only needed if the server was started with TF_KEY', { value: store.key, onOk: (v) => { store.setKey(v.trim()); location.reload(); } }),
   'print-test': async (d) => {
     if (store.mode !== 'server') return toast('Printing to printers needs the server', 'err');

@@ -7,7 +7,7 @@
 //
 // Money is always integer cents. Menu prices INCLUDE VAT (Belgian consumer prices).
 
-export const VERSION = '0.3.0';
+export const VERSION = '0.3.1';
 
 // ---------- money ----------
 export const eur = (cents) => {
@@ -180,6 +180,8 @@ export function validateConfig(c) {
   }
   if (c.cashRounding != null && ![1, 5, 10].includes(c.cashRounding)) p.push('cashRounding must be 1, 5 or 10');
   if (c.pilotMode != null && !['full', 'kds-only'].includes(c.pilotMode)) p.push('pilotMode must be full or kds-only');
+  if (c.requireDeviceTokens != null && typeof c.requireDeviceTokens !== 'boolean') p.push('requireDeviceTokens must be true or false');
+  if (c.offlineLogin != null && typeof c.offlineLogin !== 'boolean') p.push('offlineLogin must be true or false');
   if (!(c.staff || []).some((st) => st.id === 'kitchen')) p.push('staff needs an id "kitchen" (used by kitchen screens without a login)');
   return p;
 }
@@ -192,7 +194,7 @@ export function publicConfig(config) {
   const lens = new Set();
   const staff = (config.staff || []).map((st) => { if (st.pin) lens.add(String(st.pin).length); return { id: st.id, name: st.name, role: st.role }; });
   const pinLengths = lens.size ? [...lens].sort((a, b) => a - b) : [4];
-  return { ...config, staff, pinLengths };
+  return { ...config, staff, pinLengths, configVersion: configVersion(config) };
 }
 
 // Hour of day in the restaurant's time zone (the same on every device, whatever its clock settings).
@@ -804,6 +806,23 @@ export function check(config, state, event) {
 }
 
 export const reduce = (config, events, state = initialState(config)) => events.reduce((s, e) => apply(config, s, e), state);
+
+// After the restaurant's config changed (new tables, a new menu): bring the saved state in line.
+// New tables are added. Removed tables stay while an order is still open on them, so nothing is lost.
+export function adoptConfig(config, state) {
+  const s = clone(state);
+  const ids = new Set((config.tables || []).map((t) => t.id));
+  for (const id of ids) if (!s.tables[id]) s.tables[id] = { reserved: false, orderId: null };
+  for (const id of Object.keys(s.tables)) {
+    const key = s.tables[id].orderId ? null : id;
+    if (key != null && !ids.has(Number(id)) && !ids.has(id)) delete s.tables[id];
+  }
+  for (const k of ['refunds', 'rejectedPayments']) if (!Array.isArray(s[k])) s[k] = [];
+  return s;
+}
+
+// A short fingerprint of a config, so tablets notice when the server's config changed.
+export const configVersion = (config) => sha256(JSON.stringify({ ...config, configVersion: undefined })).slice(0, 16);
 
 // ---------- derived views ----------
 export function tableStatus(state, tableId) {
