@@ -466,6 +466,8 @@ function validateConfig(c) {
   }
   if (c.cashRounding != null && ![1, 5, 10].includes(c.cashRounding)) p.push('cashRounding must be 1, 5 or 10');
   if (c.pilotMode != null && !['full', 'kds-only'].includes(c.pilotMode)) p.push('pilotMode must be full or kds-only');
+  if (c.requireDeviceTokens != null && typeof c.requireDeviceTokens !== 'boolean') p.push('requireDeviceTokens must be true or false');
+  if (c.offlineLogin != null && typeof c.offlineLogin !== 'boolean') p.push('offlineLogin must be true or false');
   if (!(c.staff || []).some((st) => st.id === 'kitchen')) p.push('staff needs an id "kitchen" (used by kitchen screens without a login)');
   return p;
 }
@@ -478,7 +480,7 @@ function publicConfig(config) {
   const lens = new Set();
   const staff = (config.staff || []).map((st) => { if (st.pin) lens.add(String(st.pin).length); return { id: st.id, name: st.name, role: st.role }; });
   const pinLengths = lens.size ? [...lens].sort((a, b) => a - b) : [4];
-  return { ...config, staff, pinLengths };
+  return { ...config, staff, pinLengths, configVersion: configVersion(config) };
 }
 
 // Hour of day in the restaurant's time zone (the same on every device, whatever its clock settings).
@@ -1091,6 +1093,23 @@ function check(config, state, event) {
 
 const reduce = (config, events, state = initialState(config)) => events.reduce((s, e) => apply(config, s, e), state);
 
+// After the restaurant's config changed (new tables, a new menu): bring the saved state in line.
+// New tables are added. Removed tables stay while an order is still open on them, so nothing is lost.
+function adoptConfig(config, state) {
+  const s = clone(state);
+  const ids = new Set((config.tables || []).map((t) => t.id));
+  for (const id of ids) if (!s.tables[id]) s.tables[id] = { reserved: false, orderId: null };
+  for (const id of Object.keys(s.tables)) {
+    const key = s.tables[id].orderId ? null : id;
+    if (key != null && !ids.has(Number(id)) && !ids.has(id)) delete s.tables[id];
+  }
+  for (const k of ['refunds', 'rejectedPayments']) if (!Array.isArray(s[k])) s[k] = [];
+  return s;
+}
+
+// A short fingerprint of a config, so tablets notice when the server's config changed.
+const configVersion = (config) => sha256(JSON.stringify({ ...config, configVersion: undefined })).slice(0, 16);
+
 // ---------- derived views ----------
 function tableStatus(state, tableId) {
   const t = state.tables[tableId];
@@ -1176,7 +1195,7 @@ function mergeReports(zs) {
   return out;
 }
 
-return { VERSION, eur, toCents, splitVat, allocate, vatRate, ALLERGENS, roundCash, ROLES, kdsOnly, sessionNeeded, managerOnEvent, validateEvent, validateConfig, pinHash, publicConfig, hourOf, validateMods, modsPrice, modsLabel, buildLine, sha256, initialState, orderTotals, unpaidByRate, itemsAmount, preparePayment, prepareRefund, refundableByRate, verifyChain, cashTaken, apply, check, reduce, tableStatus, buildReport, mergeReports };
+return { VERSION, eur, toCents, splitVat, allocate, vatRate, ALLERGENS, roundCash, ROLES, kdsOnly, sessionNeeded, managerOnEvent, validateEvent, validateConfig, pinHash, publicConfig, hourOf, validateMods, modsPrice, modsLabel, buildLine, sha256, initialState, orderTotals, unpaidByRate, itemsAmount, preparePayment, prepareRefund, refundableByRate, verifyChain, cashTaken, apply, check, reduce, adoptConfig, configVersion, tableStatus, buildReport, mergeReports };
 })();
 const __store = (() => {
 // store.js: local-first event store for the browser.
@@ -1231,8 +1250,29 @@ class Store {
     if (this.mode === 'auto') { this.mode = 'local'; }
     this.config = cfg; LS.set('config', cfg);
     if (!this.base.state) this.base = { seq: 0, state: C.initialState(cfg) };
-    if (this.mode === 'server') this.connect();
+    // Tablets must be linked with their own key first (manager, in Settings).
+    this.needsLink = this.mode === 'server' && cfg.requireDeviceTokens === true && !LS.get('deviceLinked', false);
+    if (this.mode === 'server' && !this.needsLink) this.connect();
     this.emitChange({});
+  }
+
+  // A manager links this tablet: the server gives it its own key, bound to its device name.
+  async linkDevice(device, managerToken) {
+    const r = await fetch('api/devices/enroll', { method: 'POST', headers: this.headers(), body: JSON.stringify({ device, token: managerToken }) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || 'Could not link this tablet');
+    this.setKey(j.deviceToken); LS.set('deviceLinked', true); LS.set('deviceLinkedAs', device);
+    return j;
+  }
+  async listDevices(managerToken) {
+    const r = await fetch('api/devices/list', { method: 'POST', headers: this.headers(), body: JSON.stringify({ token: managerToken }) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || 'Could not list tablets');
+    return j;
+  }
+  async revokeDevice(device, managerToken) {
+    const r = await fetch('api/devices/revoke', { method: 'POST', headers: this.headers(), body: JSON.stringify({ device, token: managerToken }) });
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'Could not revoke');
   }
 
   headers() { return this.key ? { 'x-tf-key': this.key, 'Content-Type': 'application/json' } : { 'Content-Type': 'application/json' }; }
@@ -1280,6 +1320,7 @@ class Store {
     try {
       const batch = this.outbox.slice(0, 50);
       const r = await fetch('api/events', { method: 'POST', headers: this.headers(), body: JSON.stringify({ events: batch }) });
+      if (r.status === 401 || r.status === 403) { this.lastError = (await r.json().catch(() => ({}))).error || 'This tablet\'s key was refused: link it again in Settings'; this.authProblem = true; this.emitChange({}); return; }
       if (!r.ok) throw new Error('Server answered ' + r.status);
       const res = await r.json();
       for (const rej of res.rejected || []) {
@@ -1319,8 +1360,14 @@ class Store {
     const url = 'api/stream' + (this.key ? '?key=' + encodeURIComponent(this.key) : '');
     const es = new EventSource(url);
     this.es = es;
-    es.addEventListener('hello', async () => {
+    es.addEventListener('hello', async (m) => {
       try {
+        // The server restarted with another config (new menu, tables, staff): take it over first.
+        const v = JSON.parse(m.data || '{}').configVersion;
+        if (v && this.config?.configVersion && v !== this.config.configVersion) {
+          const r = await fetch('api/config', { headers: this.headers(), cache: 'no-store' });
+          if (r.ok) { this.config = await r.json(); LS.set('config', this.config); this.configChanged = true; }
+        }
         await this.pull();
         this.online = true;
         // anything still in the outbox that the server already has is harmless: it de-duplicates by id
@@ -1379,7 +1426,7 @@ class Store {
   logout(token) { if (this.mode === 'server' && token) fetch('api/logout', { method: 'POST', headers: this.headers(), body: JSON.stringify({ token }) }).catch(() => {}); }
 
   setMode(mode) { LS.set('mode', mode); location.reload(); }
-  setKey(k) { this.key = k; LS.set('key', k); }
+  setKey(k) { this.key = k; LS.set('key', k); LS.set('deviceLinked', false); }
 
   resetDevice() {
     for (const k of Object.keys(localStorage)) if (k.startsWith('tf.') && k !== 'tf.device') localStorage.removeItem(k);
@@ -2017,7 +2064,8 @@ function renderSettings() {
     <div class="card"><div class="h-label">Sync</div>
       <div class="muted">${store.mode === 'server' ? `Connected to the TableFlow server · ${store.online ? 'online' : 'offline'} · ${store.outbox.length} waiting · event ${store.base.seq}` : 'This device works on its own (no server). Data stays on this tablet.'}</div>
       <div class="row wrap" style="margin-top:10px">${store.mode === 'server' ? '<button class="btn sm" data-act="mode-local">Work without server</button>' : '<button class="btn sm" data-act="mode-server">Look for server</button>'}
-      <button class="btn sm" data-act="set-key">Server key</button></div></div></div>
+      <button class="btn sm" data-act="set-key">Server key</button>
+      ${store.mode === 'server' ? (LS.get('deviceLinked', false) ? '<span class="dim" style="font-size:12px">Linked with its own key</span>' : '<button class="btn sm primary" data-act="link-device">Link this tablet (manager)</button>') + '<button class="btn sm" data-act="list-devices">Linked tablets</button>' : ''}</div></div></div>
     <div class="grid2"><div class="card"><div class="h-label">Printers</div><div class="muted" style="font-size:13px">Set printer addresses on the server in data/printers.json. Test each one here.</div>
       <div class="opts" style="margin-top:10px">${[...Object.keys(c.stations), 'receipt'].map((k) => `<button class="opt" data-act="print-test" data-t="${k}">${esc(c.stations[k] || 'Receipt')}</button>`).join('')}</div></div>
     <div class="card"><div class="h-label">Data</div><div class="row wrap"><button class="btn sm" data-act="export-all">Export everything (JSON)</button><button class="btn sm red" data-act="reset-device">Reset this device</button></div>
@@ -2032,6 +2080,9 @@ function renderSettings() {
 function alertsHtml() {
   if (!ui.user && !ui.kdsMode) return '';
   const out = [];
+  if (store.needsLink) out.push('<div class="warn"><span class="grow"><b>This tablet is not linked yet.</b> A manager links it once in Settings. Until then nothing is saved on the server.</span><button class="btn sm" data-act="tab" data-tab="settings">Settings</button></div>');
+  if (store.authProblem) out.push('<div class="warn"><span class="grow"><b>The server refused this tablet\'s key.</b> It may have been revoked. A manager can link it again in Settings.</span></div>');
+  if (store.configChanged) out.push('<div class="note"><span class="grow">The menu or settings changed on the server and were loaded.</span><button class="btn sm ghost" data-act="config-ack">OK</button></div>');
   for (const x of (S().rejectedPayments || []).filter((r) => !r.resolved)) {
     out.push(`<div class="warn"><span class="grow"><b>Payment not accepted:</b> ${eur(x.amount || 0)} ${esc(x.method || '')} on ${esc(x.device)} by ${esc(staffName(x.staff))} at ${hm(x.at)}. ${esc(x.msg)}. Refund the guest or charge the right bill again.</span>
       <button class="btn sm" data-act="resolve-rejected" data-id="${esc(x.id)}">Mark sorted out</button></div>`);
@@ -2156,13 +2207,29 @@ const A = {
   'view-period': (d) => { ui.reportView = d.p; render(); },
   'export-period': (d) => exportPeriod(d.p),
   'dismiss-rejected': (d) => store.dismissRejected(d.id),
+  'config-ack': () => { store.configChanged = false; render(); },
   'resolve-rejected': (d) => requireManager('sort out a payment', (mgr, tok) => promptBox('How was it sorted out?', 'For example: refunded on the card terminal', { okLabel: 'Save', onOk: (note) => { if (note.trim()) act('rejected.resolve', { rejectedId: d.id, note: note.trim(), approvedBy: mgr.id }, { approver: tok }); } })),
   'drawer-open': () => promptBox('Open cash drawer', 'Float (cash in the drawer at the start)', { value: '150,00', inputmode: 'decimal', okLabel: 'Open', onOk: (v) => act('drawer.open', { float: C.toCents(v) }) }),
   'drawer-close': () => promptBox('Close cash drawer', 'Count the cash in the drawer and enter the total', { inputmode: 'decimal', okLabel: 'Close drawer', onOk: (v) => { if (act('drawer.close', { counted: C.toCents(v) })) { const d = S().drawerLog.at(-1); toast(d.variance === 0 ? 'Drawer is exact' : `Difference ${eur(d.variance)}`, d.variance === 0 ? 'ok' : 'err'); } } }),
-  'dev-rename': () => { const v = $('dev-name').value.trim().toUpperCase().replace(/[^A-Z0-9]/g, ''); if (!v) return; if (S().chain[device]?.seq) return toast('This device already made receipts: keep its name', 'err'); LS.set('device', v); location.reload(); },
+  'dev-rename': () => { const v = $('dev-name').value.trim().toUpperCase().replace(/[^A-Z0-9]/g, ''); if (!v) return; if (S().chain[device]?.seq) return toast('This device already made receipts: keep its name', 'err'); if (LS.get('deviceLinked', false)) return toast('This tablet is linked under its name: keep it', 'err'); LS.set('device', v); location.reload(); },
   'kds-mode': (d, el) => { LS.set('kdsMode', el.checked); location.reload(); },
   'mode-local': () => confirmBox('Work without the server?', 'Only do this if there is no TableFlow server. Waiting events stay on this device.', 'Switch', () => store.setMode('local'), true),
   'mode-server': () => store.setMode('auto'),
+  'link-device': () => requireManager('link this tablet', async (mgr, tok) => {
+    if (!tok) return toast('Linking needs the server: connect first', 'err');
+    try { await store.linkDevice(device, tok); toast('Tablet linked with its own key', 'ok'); setTimeout(() => location.reload(), 600); } catch (err) { toast(err.message, 'err'); }
+  }),
+  'list-devices': () => requireManager('see linked tablets', async (mgr, tok) => {
+    if (!tok) return toast('Needs the server: connect first', 'err');
+    try {
+      const { devices, you } = await store.listDevices(tok);
+      openModal(() => `<div class="modal-title">Linked tablets</div><div class="modal-sub">Revoke a tablet that is lost or replaced. Its key stops working at once.</div>
+        <table class="t">${devices.map((d) => `<tr><td><b>${esc(d.device)}</b>${d.device === you ? ' <span class="dim">(this tablet)</span>' : ''}</td><td class="dim">${new Date(d.enrolledAt).toLocaleDateString('nl-BE')} · ${esc(staffName(d.by))}</td>
+          <td class="n">${d.revokedAt ? '<span class="dim">revoked</span>' : `<button class="btn sm red" data-act="revoke-device" data-d="${esc(d.device)}">Revoke</button>`}</td></tr>`).join('') || '<tr><td class="dim">No linked tablets yet</td></tr>'}</table>
+        <div class="row" style="margin-top:14px"><button class="btn grow" data-act="modal-close">Close</button></div>`, { tok });
+    } catch (err) { toast(err.message, 'err'); }
+  }),
+  'revoke-device': async (d) => { const tok = modalState?.tok; try { await store.revokeDevice(d.d, tok); toast(`${d.d} revoked`, 'ok'); closeModal(); } catch (err) { toast(err.message, 'err'); } },
   'set-key': () => promptBox('Server key', 'Only needed if the server was started with TF_KEY', { value: store.key, onOk: (v) => { store.setKey(v.trim()); location.reload(); } }),
   'print-test': async (d) => {
     if (store.mode !== 'server') return toast('Printing to printers needs the server', 'err');

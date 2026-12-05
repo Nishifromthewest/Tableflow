@@ -51,8 +51,29 @@ export class Store {
     if (this.mode === 'auto') { this.mode = 'local'; }
     this.config = cfg; LS.set('config', cfg);
     if (!this.base.state) this.base = { seq: 0, state: C.initialState(cfg) };
-    if (this.mode === 'server') this.connect();
+    // Tablets must be linked with their own key first (manager, in Settings).
+    this.needsLink = this.mode === 'server' && cfg.requireDeviceTokens === true && !LS.get('deviceLinked', false);
+    if (this.mode === 'server' && !this.needsLink) this.connect();
     this.emitChange({});
+  }
+
+  // A manager links this tablet: the server gives it its own key, bound to its device name.
+  async linkDevice(device, managerToken) {
+    const r = await fetch('api/devices/enroll', { method: 'POST', headers: this.headers(), body: JSON.stringify({ device, token: managerToken }) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || 'Could not link this tablet');
+    this.setKey(j.deviceToken); LS.set('deviceLinked', true); LS.set('deviceLinkedAs', device);
+    return j;
+  }
+  async listDevices(managerToken) {
+    const r = await fetch('api/devices/list', { method: 'POST', headers: this.headers(), body: JSON.stringify({ token: managerToken }) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || 'Could not list tablets');
+    return j;
+  }
+  async revokeDevice(device, managerToken) {
+    const r = await fetch('api/devices/revoke', { method: 'POST', headers: this.headers(), body: JSON.stringify({ device, token: managerToken }) });
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'Could not revoke');
   }
 
   headers() { return this.key ? { 'x-tf-key': this.key, 'Content-Type': 'application/json' } : { 'Content-Type': 'application/json' }; }
@@ -100,6 +121,7 @@ export class Store {
     try {
       const batch = this.outbox.slice(0, 50);
       const r = await fetch('api/events', { method: 'POST', headers: this.headers(), body: JSON.stringify({ events: batch }) });
+      if (r.status === 401 || r.status === 403) { this.lastError = (await r.json().catch(() => ({}))).error || 'This tablet\'s key was refused: link it again in Settings'; this.authProblem = true; this.emitChange({}); return; }
       if (!r.ok) throw new Error('Server answered ' + r.status);
       const res = await r.json();
       for (const rej of res.rejected || []) {
@@ -205,7 +227,7 @@ export class Store {
   logout(token) { if (this.mode === 'server' && token) fetch('api/logout', { method: 'POST', headers: this.headers(), body: JSON.stringify({ token }) }).catch(() => {}); }
 
   setMode(mode) { LS.set('mode', mode); location.reload(); }
-  setKey(k) { this.key = k; LS.set('key', k); }
+  setKey(k) { this.key = k; LS.set('key', k); LS.set('deviceLinked', false); }
 
   resetDevice() {
     for (const k of Object.keys(localStorage)) if (k.startsWith('tf.') && k !== 'tf.device') localStorage.removeItem(k);

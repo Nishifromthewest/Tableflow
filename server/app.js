@@ -59,6 +59,34 @@ export function openTenant({ id, dir, configFile, log = console, onDayClosed = n
     saveSessions();
     return { token, staff: { id: st.id, name: st.name, role: st.role }, expiresAt: new Date(now + SESSION_MS).toISOString() };
   };
+  // ---- tablets with their own key (device tokens) ----
+  // A manager links a tablet once; it then uses its own key instead of the restaurant key. That key
+  // only works for events from that tablet's device name, and it can be revoked when a tablet is
+  // lost. With "requireDeviceTokens": true the restaurant key can only link tablets and sign in.
+  const DEVS = path.join(dir, 'devices.json');
+  const devices = readJson(DEVS, {}); // sha256(token) -> {device, enrolledAt, by, revokedAt?}
+  const saveDevices = () => { fs.writeFileSync(DEVS + '.tmp', JSON.stringify(devices, null, 1)); fs.renameSync(DEVS + '.tmp', DEVS); };
+  t.enrollDevice = (device, by) => {
+    if (typeof device !== 'string' || !/^[A-Za-z0-9_-]{1,32}$/.test(device)) return { error: 'Bad device name' };
+    if (Object.values(devices).some((d) => d.device === device && !d.revokedAt)) return { error: 'This device name already has a key: revoke it first' };
+    const token = 'dev_' + crypto.randomBytes(24).toString('base64url');
+    devices[hashKey(token)] = { device, enrolledAt: new Date().toISOString(), by };
+    saveDevices();
+    return { deviceToken: token, device };
+  };
+  t.revokeDevice = (device, by) => {
+    let n = 0;
+    for (const d of Object.values(devices)) if (d.device === device && !d.revokedAt) { d.revokedAt = new Date().toISOString(); d.revokedBy = by; n++; }
+    if (n) saveDevices();
+    return n;
+  };
+  t.listDevices = () => Object.values(devices).map((d) => ({ device: d.device, enrolledAt: d.enrolledAt, by: d.by, revokedAt: d.revokedAt || null }));
+  t.deviceForHash = (h) => {
+    let found = null;
+    for (const [k, d] of Object.entries(devices)) if (crypto.timingSafeEqual(h, Buffer.from(k, 'hex')) && !d.revokedAt && !found) found = d.device;
+    return found;
+  };
+  t.sessionStaff = (token) => sessionStaff(token);
   t.isManagerSession = (token) => ['manager', 'admin'].includes(roleOf(sessionStaff(token)));
   t.logout = (token) => { if (sessions.delete(hashKey(token))) saveSessions(); };
   const sessionStaff = (token, now = Date.now()) => {
@@ -154,14 +182,15 @@ export function openTenant({ id, dir, configFile, log = console, onDayClosed = n
     if (onDayClosed) onDayClosed(t);
   }
 
-  // Accept events from a device. Every event is checked for shape first, then by the reducer
+  // Accept events from a device. `fromDevice` is set when the request came with a tablet's own key. Every event is checked for shape first, then by the reducer
   // (permissions, money rules). Events the reducer rejects are still logged for the audit trail.
-  t.ingest = async (events) => {
+  t.ingest = async (events, fromDevice = null) => {
     const accepted = []; const rejected = []; const logged = [];
     for (const e of events) {
       const bad = C.validateEvent(e);
       if (bad) { rejected.push({ id: typeof e?.id === 'string' ? e.id.slice(0, 80) : null, msg: bad }); continue; }
       if (e.loc != null && e.loc !== id) { rejected.push({ id: e.id, msg: 'Event belongs to another location' }); continue; }
+      if (fromDevice && (e.device !== fromDevice || (e.receipt && e.receipt.device !== fromDevice))) { rejected.push({ id: e.id, msg: 'Event comes from another device than this tablet\'s key' }); continue; }
       if (t.seen.has(e.id)) continue; // already have it (client retry)
       const noSession = t.checkSession(e);
       if (noSession) { rejected.push({ id: e.id, type: e.type, msg: noSession }); continue; }
@@ -224,15 +253,20 @@ export function loadTenants({ dataDir, appDir = path.join(ROOT, 'app'), singleKe
   return { mode: 'single', tenants, keys };
 }
 
-// Which restaurant does this key open? Compares every hash in constant time.
-export function tenantForKey(reg, key) {
-  if (reg.mode === 'single' && !reg.keys.length) return reg.tenants.get('default');
-  if (!key) return null;
+// Which restaurant does this key open, and is it a tablet's own key? Compares hashes in constant time.
+// Returns {t, device} (device = null for the restaurant key) or null.
+export function resolveKey(reg, key) {
+  if (reg.mode === 'single' && !reg.keys.length && !key) return { t: reg.tenants.get('default'), device: null };
+  if (!key || typeof key !== 'string' || key.length > 200) return null;
   const h = Buffer.from(hashKey(key), 'hex');
   let found = null;
   for (const k of reg.keys) if (crypto.timingSafeEqual(h, k.hash) && !found) found = k.id;
-  return found ? reg.tenants.get(found) : null;
+  if (found) return { t: reg.tenants.get(found), device: null };
+  for (const t of reg.tenants.values()) { const d = t.deviceForHash(h); if (d) return { t, device: d }; }
+  if (reg.mode === 'single' && !reg.keys.length) return { t: reg.tenants.get('default'), device: null };
+  return null;
 }
+export const tenantForKey = (reg, key) => resolveKey(reg, key)?.t || null;
 
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8', '.webmanifest': 'application/manifest+json', '.svg': 'image/svg+xml', '.png': 'image/png' };
 const SECURITY_HEADERS = { 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'SAMEORIGIN' };
@@ -257,8 +291,27 @@ export function createApp({ dataDir, appDir = path.join(ROOT, 'app'), singleKey 
         // POSTs need the key in a header and a JSON body: a web page on a tablet cannot forge that (CSRF).
         if (req.method === 'POST' && !String(req.headers['content-type'] || '').startsWith('application/json')) return json(res, 415, { error: 'Send JSON' });
         const key = req.headers['x-tf-key'] || (req.method === 'GET' ? url.searchParams.get('key') : null);
-        const t = tenantForKey(reg, key);
-        if (!t) return json(res, 401, { error: 'Wrong key' });
+        const who = resolveKey(reg, key);
+        if (!who) return json(res, 401, { error: 'Wrong key' });
+        const { t, device: keyDevice } = who;
+        const OPEN_WITH_RESTAURANT_KEY = ['/api/health', '/api/config', '/api/login', '/api/logout', '/api/devices/enroll', '/api/devices/list', '/api/devices/revoke'];
+        if (t.config.requireDeviceTokens && !keyDevice && !OPEN_WITH_RESTAURANT_KEY.includes(url.pathname)) return json(res, 403, { error: 'Link this tablet first (Settings, with a manager PIN)' });
+        if (url.pathname === '/api/devices/enroll' && req.method === 'POST') {
+          const { device, token } = await readBody(req, 1e4);
+          if (!t.isManagerSession(token)) return json(res, 403, { error: 'Needs a manager PIN' });
+          const r = t.enrollDevice(device, t.sessionStaff(token));
+          return r.error ? json(res, 400, r) : json(res, 200, r);
+        }
+        if (url.pathname === '/api/devices/list' && req.method === 'POST') {
+          const { token } = await readBody(req, 1e4);
+          if (!t.isManagerSession(token)) return json(res, 403, { error: 'Needs a manager PIN' });
+          return json(res, 200, { devices: t.listDevices(), you: keyDevice });
+        }
+        if (url.pathname === '/api/devices/revoke' && req.method === 'POST') {
+          const { device, token } = await readBody(req, 1e4);
+          if (!t.isManagerSession(token)) return json(res, 403, { error: 'Needs a manager PIN' });
+          return json(res, 200, { revoked: t.revokeDevice(device, t.sessionStaff(token)) });
+        }
         if (url.pathname === '/api/login' && req.method === 'POST') {
           const { pin } = await readBody(req, 1e4);
           const r = t.login(pin, req.socket.remoteAddress || '?');
@@ -279,7 +332,7 @@ export function createApp({ dataDir, appDir = path.join(ROOT, 'app'), singleKey 
           const body = await readBody(req);
           if (!Array.isArray(body.events)) return json(res, 400, { error: 'Send {events: [...]}' });
           if (body.events.length > 500) return json(res, 413, { error: 'At most 500 events per request' });
-          return json(res, 200, await t.ingest(body.events));
+          return json(res, 200, await t.ingest(body.events, keyDevice));
         }
         if (url.pathname === '/api/stream') {
           if (t.clients.size >= maxStreams) return json(res, 503, { error: 'Too many screens connected' });

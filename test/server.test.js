@@ -273,3 +273,45 @@ test('a menu change between a crash and the restart does not lose the day (repla
   const third = await start({ dataDir: dir, singleKey: K });
   assert.equal((await third.call('/api/state', { key: K })).body.state.orders.CR.lines.length, 2);
 });
+
+test('tablets with their own key: linked by a manager, bound to one device name, revocable', async () => {
+  const dir = tmp();
+  const cfg = JSON.parse(JSON.stringify(baseConfig)); cfg.requireDeviceTokens = true;
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify(cfg));
+  const { call } = await start({ dataDir: dir, singleKey: 'restaurant-key-7' });
+  const K = 'restaurant-key-7';
+  const sam = (await call('/api/login', { key: K, method: 'POST', body: { pin: '9999' } })).body.token;
+  const ana = (await call('/api/login', { key: K, method: 'POST', body: { pin: '1111' } })).body.token;
+  // the restaurant key alone may only sign in and link tablets
+  assert.equal((await call('/api/state', { key: K })).status, 403);
+  assert.equal((await call('/api/events', { key: K, method: 'POST', body: { events: [] } })).status, 403);
+  assert.equal((await call('/api/devices/enroll', { key: K, method: 'POST', body: { device: 'POS1', token: ana } })).status, 403, 'a server cannot link tablets');
+  const en = (await call('/api/devices/enroll', { key: K, method: 'POST', body: { device: 'POS1', token: sam } })).body;
+  assert.ok(en.deviceToken.startsWith('dev_'));
+  assert.equal((await call('/api/devices/enroll', { key: K, method: 'POST', body: { device: 'POS1', token: sam } })).status, 400, 'one key per device name');
+  const D = en.deviceToken;
+  assert.equal((await call('/api/state', { key: D })).status, 200);
+  // events must come from the device the key belongs to
+  let r = await call('/api/events', { key: D, method: 'POST', body: { events: [ev('order.open', { orderId: 'DV1', tableId: 1, device: 'POS2' })] } });
+  assert.match(r.body.rejected[0].msg, /another device/);
+  r = await call('/api/events', { key: D, method: 'POST', body: { events: [ev('order.open', { orderId: 'DV1', tableId: 1, device: 'POS1' })] } });
+  assert.deepEqual(r.body.rejected, []);
+  const list = (await call('/api/devices/list', { key: D, method: 'POST', body: { token: sam } })).body;
+  assert.equal(list.devices.length, 1); assert.equal(list.you, 'POS1');
+  assert.equal(JSON.stringify(list).includes(D), false, 'keys are never listed');
+  // lost tablet: revoke, and its key stops working at once
+  assert.equal((await call('/api/devices/revoke', { key: K, method: 'POST', body: { device: 'POS1', token: sam } })).body.revoked, 1);
+  assert.equal((await call('/api/state', { key: D })).status, 401);
+  // a device key of restaurant A never opens restaurant B
+  assert.equal(fs.readFileSync(path.join(dir, 'devices.json'), 'utf8').includes(D), false, 'only the hash is stored');
+});
+
+test('a tablet key of one restaurant does not open another', async () => {
+  const { call } = await start({ dataDir: twoTenants() });
+  const A = 'alpha-key-123456'; const B = 'beta-key-1234567';
+  const sam = (await call('/api/login', { key: A, method: 'POST', body: { pin: '9999' } })).body.token;
+  const D = (await call('/api/devices/enroll', { key: A, method: 'POST', body: { device: 'POS1', token: sam } })).body.deviceToken;
+  assert.equal((await call('/api/config', { key: D })).body.location.id, 'alpha');
+  // a manager session of Alpha is worthless at Beta
+  assert.equal((await call('/api/devices/enroll', { key: B, method: 'POST', body: { device: 'POS9', token: sam } })).status, 403);
+});

@@ -180,6 +180,8 @@ export function validateConfig(c) {
   }
   if (c.cashRounding != null && ![1, 5, 10].includes(c.cashRounding)) p.push('cashRounding must be 1, 5 or 10');
   if (c.pilotMode != null && !['full', 'kds-only'].includes(c.pilotMode)) p.push('pilotMode must be full or kds-only');
+  if (c.requireDeviceTokens != null && typeof c.requireDeviceTokens !== 'boolean') p.push('requireDeviceTokens must be true or false');
+  if (c.offlineLogin != null && typeof c.offlineLogin !== 'boolean') p.push('offlineLogin must be true or false');
   if (!(c.staff || []).some((st) => st.id === 'kitchen')) p.push('staff needs an id "kitchen" (used by kitchen screens without a login)');
   return p;
 }
