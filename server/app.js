@@ -15,6 +15,7 @@ import { fileURLToPath } from 'node:url';
 import * as C from '../app/core.js';
 import { Ticket, kitchenTicket, receiptTicket, send } from './escpos.js';
 import { backup } from './backup.js';
+import { readPullConfig, startOnlinePull } from './online.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const TENANT_ID = /^[a-z0-9-]{1,40}$/;
@@ -85,6 +86,57 @@ export function openTenant({ id, dir, configFile, log = console, onDayClosed = n
     let found = null;
     for (const [k, d] of Object.entries(devices)) if (crypto.timingSafeEqual(h, Buffer.from(k, 'hex')) && !d.revokedAt && !found) found = d.device;
     return found;
+  };
+  // ---- integrations (website, delivery platforms) ----
+  // An integration key can only hand in online orders (POST /api/online/orders). A manager makes it
+  // in Settings; it is shown once and kept hashed. Revoked keys stop at once.
+  const INTS = path.join(dir, 'integrations.json');
+  const integrations = readJson(INTS, {}); // sha256(token) -> {name, createdAt, by, revokedAt?}
+  const saveInts = () => { fs.writeFileSync(INTS + '.tmp', JSON.stringify(integrations, null, 1)); fs.renameSync(INTS + '.tmp', INTS); };
+  t.createIntegration = (name, by) => {
+    if (typeof name !== 'string' || !/^[A-Za-z0-9 _-]{1,40}$/.test(name)) return { error: 'Name: letters, digits, space, - or _' };
+    if (Object.values(integrations).some((x) => x.name === name && !x.revokedAt)) return { error: 'This name already has a key: revoke it first' };
+    const token = 'int_' + crypto.randomBytes(24).toString('base64url');
+    integrations[hashKey(token)] = { name, createdAt: new Date().toISOString(), by };
+    saveInts();
+    return { integrationKey: token, name };
+  };
+  t.revokeIntegration = (name, by) => {
+    let n = 0;
+    for (const x of Object.values(integrations)) if (x.name === name && !x.revokedAt) { x.revokedAt = new Date().toISOString(); x.revokedBy = by; n++; }
+    if (n) saveInts();
+    return n;
+  };
+  t.listIntegrations = () => Object.values(integrations).map((x) => ({ name: x.name, createdAt: x.createdAt, by: x.by, revokedAt: x.revokedAt || null }));
+  t.integrationForHash = (h) => {
+    let found = null;
+    for (const [k, x] of Object.entries(integrations)) if (crypto.timingSafeEqual(h, Buffer.from(k, 'hex')) && !x.revokedAt && !found) found = x.name;
+    return found;
+  };
+  // Turn an order in the shared online shape (docs/online-orders.md) into one online.order event.
+  // Returns {code, body}. 422 lists menu ids TableFlow does not know, so the sender can hold the order.
+  t.onlineOrder = async (o, via) => {
+    if (!o || typeof o !== 'object') return { code: 400, body: { error: 'Send {order: {...}}' } };
+    const source = o.source || 'web';
+    if (!C.ONLINE_SOURCES.includes(source)) return { code: 400, body: { error: 'Unknown source' } };
+    if (typeof o.externalId !== 'string' || !/^[A-Za-z0-9._:-]{1,60}$/.test(o.externalId)) return { code: 400, body: { error: 'Bad externalId' } };
+    const orderId = C.onlineOrderId(source, o.externalId);
+    const at = new Date().toISOString();
+    const eventId = 'online-' + hashKey(orderId + '|' + at + '|' + crypto.randomBytes(4).toString('hex')).slice(0, 24);
+    if (t.state.orders[orderId] || (t.state.onlineSeen || []).includes(orderId)) return { code: 200, body: { ok: true, orderId, duplicate: true } };
+    if (!Array.isArray(o.lines) || !o.lines.length) return { code: 400, body: { error: 'The order has no lines' } };
+    const unknown = [...new Set(o.lines.map((l) => l?.itemId).filter((id) => !config.menu.items.some((i) => i.id === id)))].map((x) => String(x).slice(0, 60));
+    if (unknown.length) return { code: 422, body: { error: 'Unknown menu items', unknown } };
+    const e = {
+      id: eventId, type: 'online.order', at, device: 'online', staff: C.ONLINE_STAFF,
+      orderId, source, externalId: o.externalId, via: String(via || '').slice(0, 40),
+      fulfil: o.type === 'delivery' ? 'delivery' : 'takeaway', name: String(o.customer?.name || '').slice(0, 40),
+      readyAt: o.readyAt || null, note: String(o.note || '').slice(0, 500), extTotal: Number.isInteger(o.total) ? o.total : null,
+      lines: o.lines.slice(0, 100).map((l) => ({ itemId: l.itemId, qty: l.qty, ...(l.note ? { note: String(l.note).slice(0, 200) } : {}) })),
+    };
+    const r = await t.ingest([e], null, { online: true });
+    if (r.rejected.length) return { code: 422, body: { error: r.rejected[0].msg } };
+    return { code: 200, body: { ok: true, orderId, duplicate: false } };
   };
   t.sessionStaff = (token) => sessionStaff(token);
   t.isManagerSession = (token) => ['manager', 'admin'].includes(roleOf(sessionStaff(token)));
@@ -159,7 +211,7 @@ export function openTenant({ id, dir, configFile, log = console, onDayClosed = n
   };
 
   async function sideEffects(before, after, e) {
-    if (e.type === 'order.send' || e.type === 'order.fire') {
+    if (e.type === 'order.send' || e.type === 'order.fire' || e.type === 'online.order') {
       for (const k of Object.values(after.tickets)) {
         const old = before.tickets[k.id];
         const nowLive = !k.held && k.orderId === e.orderId;
@@ -193,13 +245,14 @@ export function openTenant({ id, dir, configFile, log = console, onDayClosed = n
 
   // Accept events from a device. `fromDevice` is set when the request came with a tablet's own key. Every event is checked for shape first, then by the reducer
   // (permissions, money rules). Events the reducer rejects are still logged for the audit trail.
-  t.ingest = async (events, fromDevice = null) => {
+  t.ingest = async (events, fromDevice = null, { online = false } = {}) => {
     const accepted = []; const rejected = []; const logged = [];
     for (const e of events) {
       const bad = C.validateEvent(e);
       if (bad) { rejected.push({ id: typeof e?.id === 'string' ? e.id.slice(0, 80) : null, msg: bad }); continue; }
       if (e.loc != null && e.loc !== id) { rejected.push({ id: e.id, msg: 'Event belongs to another location' }); continue; }
       if (fromDevice && (e.device !== fromDevice || (e.receipt && e.receipt.device !== fromDevice))) { rejected.push({ id: e.id, msg: 'Event comes from another device than this tablet\'s key' }); continue; }
+      if ((e.type === 'online.order') !== online) { rejected.push({ id: e.id, type: e.type, msg: online ? 'Only online orders here' : 'Online orders come in through an integration key' }); continue; }
       if (t.seen.has(e.id)) continue; // already have it (client retry)
       const noSession = t.checkSession(e);
       if (noSession) { rejected.push({ id: e.id, type: e.type, msg: noSession }); continue; }
@@ -237,6 +290,8 @@ export function openTenant({ id, dir, configFile, log = console, onDayClosed = n
     t.broadcast([{ id: 'sys-' + Date.now(), type: 'sys.config', configVersion: t.publicConfig.configVersion, at: new Date().toISOString() }]);
     return t.publicConfig.configVersion;
   };
+
+  t.menuImportPreview = (exported, opts) => C.menuImportChanges(config, exported, opts);
 
   t.archiveFiles = () => fs.readdirSync(path.join(dir, 'archive')).filter((f) => /^z-\d{5}\.json$/.test(f)).sort();
   t.readArchive = (f) => readJson(path.join(dir, 'archive', f), null);
@@ -289,6 +344,7 @@ export function resolveKey(reg, key) {
   for (const k of reg.keys) if (crypto.timingSafeEqual(h, k.hash) && !found) found = k.id;
   if (found) return { t: reg.tenants.get(found), device: null };
   for (const t of reg.tenants.values()) { const d = t.deviceForHash(h); if (d) return { t, device: d }; }
+  for (const t of reg.tenants.values()) { const n = t.integrationForHash(h); if (n) return { t, device: null, integration: n }; }
   if (reg.mode === 'single' && !reg.keys.length) return { t: reg.tenants.get('default'), device: null };
   return null;
 }
@@ -305,8 +361,13 @@ const readBody = (req, limit = 2e6) => new Promise((resolve, reject) => {
   req.on('error', reject);
 });
 
-export function createApp({ dataDir, appDir = path.join(ROOT, 'app'), singleKey = '', allowOpen = false, log = console, maxStreams = 50, backupDir = '' } = {}) {
+export function createApp({ dataDir, appDir = path.join(ROOT, 'app'), singleKey = '', allowOpen = false, log = console, maxStreams = 50, backupDir = '', onlinePull = true, fetch = globalThis.fetch } = {}) {
   const reg = loadTenants({ dataDir, appDir, singleKey, allowOpen, log, backupDir });
+  // Website orders: a restaurant with an online.json in its folder pulls them (server/online.js).
+  for (const t of reg.tenants.values()) {
+    const cfg = readPullConfig(t.dir);
+    if (cfg) { t.onlinePull = startOnlinePull(t, cfg, { fetch, log, autoStart: onlinePull }); log.log(`${t.id}: online orders from ${new URL(cfg.feedUrl).host}`); }
+  }
   const APP = path.resolve(appDir);
 
   const server = http.createServer(async (req, res) => {
@@ -316,10 +377,19 @@ export function createApp({ dataDir, appDir = path.join(ROOT, 'app'), singleKey 
         if (url.pathname === '/api/ping') return json(res, 200, { ok: true, version: C.VERSION });
         // POSTs need the key in a header and a JSON body: a web page on a tablet cannot forge that (CSRF).
         if (req.method === 'POST' && !String(req.headers['content-type'] || '').startsWith('application/json')) return json(res, 415, { error: 'Send JSON' });
-        const key = req.headers['x-tf-key'] || (req.method === 'GET' ? url.searchParams.get('key') : null);
+        const bearer = /^Bearer (\S{1,200})$/.exec(String(req.headers.authorization || ''))?.[1];
+        const key = req.headers['x-tf-key'] || bearer || (req.method === 'GET' ? url.searchParams.get('key') : null);
         const who = resolveKey(reg, key);
         if (!who) return json(res, 401, { error: 'Wrong key' });
-        const { t, device: keyDevice } = who;
+        const { t, device: keyDevice, integration } = who;
+        // An integration key opens one door only: handing in online orders.
+        if (integration) {
+          if (url.pathname !== '/api/online/orders' || req.method !== 'POST') return json(res, 403, { error: 'An integration key can only send online orders' });
+          const { order } = await readBody(req, 2e5);
+          const r = await t.onlineOrder(order, integration);
+          return json(res, r.code, r.body);
+        }
+        if (url.pathname === '/api/online/orders') return json(res, 403, { error: 'Use an integration key (Settings, Online orders)' });
         const OPEN_WITH_RESTAURANT_KEY = ['/api/health', '/api/config', '/api/login', '/api/logout', '/api/devices/enroll', '/api/devices/list', '/api/devices/revoke'];
         if (t.config.requireDeviceTokens && !keyDevice && !OPEN_WITH_RESTAURANT_KEY.includes(url.pathname)) return json(res, 403, { error: 'Link this tablet first (Settings, with a manager PIN)' });
         if (url.pathname === '/api/devices/enroll' && req.method === 'POST') {
@@ -333,6 +403,26 @@ export function createApp({ dataDir, appDir = path.join(ROOT, 'app'), singleKey 
           if (!t.isManagerSession(token)) return json(res, 403, { error: 'Needs a manager PIN' });
           try { return json(res, 200, { ok: true, configVersion: t.updateMenu(changes, t.sessionStaff(token)) }); }
           catch (err) { return json(res, 400, { error: err.message }); }
+        }
+        if (url.pathname === '/api/menu/import' && req.method === 'POST') {
+          // A manager imports a menu (from the website's export): preview first, then {apply: true}.
+          const { menu, hideMissing, apply, token } = await readBody(req, 2e6);
+          if (!t.isManagerSession(token)) return json(res, 403, { error: 'Needs a manager PIN' });
+          try {
+            const p = t.menuImportPreview(menu, { hideMissing: !!hideMissing });
+            if (!apply) return json(res, 200, { preview: true, ...p });
+            if (!p.changes.length) return json(res, 200, { ok: true, ...p, configVersion: t.publicConfig.configVersion });
+            return json(res, 200, { ok: true, ...p, configVersion: t.updateMenu(p.changes, t.sessionStaff(token)) });
+          } catch (err) { return json(res, 400, { error: err.message }); }
+        }
+        if (url.pathname.startsWith('/api/integrations/') && req.method === 'POST') {
+          const { name, token } = await readBody(req, 1e4);
+          if (!t.isManagerSession(token)) return json(res, 403, { error: 'Needs a manager PIN' });
+          const by = t.sessionStaff(token);
+          if (url.pathname === '/api/integrations/create') { const r = t.createIntegration(name, by); return json(res, r.error ? 400 : 200, r); }
+          if (url.pathname === '/api/integrations/list') return json(res, 200, { integrations: t.listIntegrations(), pull: t.onlinePull?.status() || null });
+          if (url.pathname === '/api/integrations/revoke') return json(res, 200, { revoked: t.revokeIntegration(name, by) });
+          return json(res, 404, { error: 'Not found' });
         }
         if (url.pathname === '/api/devices/list' && req.method === 'POST') {
           const { token } = await readBody(req, 1e4);
@@ -353,7 +443,7 @@ export function createApp({ dataDir, appDir = path.join(ROOT, 'app'), singleKey 
           const { token } = await readBody(req, 1e4);
           t.logout(token); return json(res, 200, { ok: true });
         }
-        if (url.pathname === '/api/health') return json(res, 200, { ok: true, location: t.id, seq: t.seq, day: t.state.day.no, version: C.VERSION });
+        if (url.pathname === '/api/health') return json(res, 200, { ok: true, location: t.id, seq: t.seq, day: t.state.day.no, version: C.VERSION, online: t.onlinePull ? (({ lastOkAt, lastError, held }) => ({ lastOkAt, lastError, held }))(t.onlinePull.status()) : null });
         if (url.pathname === '/api/config') return json(res, 200, t.publicConfig);
         if (url.pathname === '/api/state') {
           const ids = (url.searchParams.get('ids') || '').split(',').filter(Boolean).slice(0, 5000);
@@ -420,7 +510,7 @@ export function createApp({ dataDir, appDir = path.join(ROOT, 'app'), singleKey 
 
   const saveAll = () => { for (const t of reg.tenants.values()) t.writeSnapshot(); };
   const close = () => new Promise((resolve) => {
-    for (const t of reg.tenants.values()) for (const c of t.clients) c.end();
+    for (const t of reg.tenants.values()) { t.onlinePull?.stop(); for (const c of t.clients) c.end(); }
     saveAll(); server.close(() => resolve());
   });
   return { server, reg, saveAll, close };

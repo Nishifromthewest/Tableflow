@@ -97,6 +97,20 @@ export class Store {
     if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'Could not revoke');
   }
 
+  // Manager calls to the server (menu import, integration keys). Throws with the server's message.
+  async managerCall(pathname, body, managerToken) {
+    if (this.mode !== 'server') throw new Error('Needs the TableFlow server: connect first');
+    const r = await fetch(pathname, { method: 'POST', headers: this.headers(), body: JSON.stringify({ ...body, token: managerToken }) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || 'The server refused this');
+    return j;
+  }
+  async importMenu(menu, { hideMissing = false, apply = false }, managerToken) {
+    const j = await this.managerCall('api/menu/import', { menu, hideMissing, apply }, managerToken);
+    if (apply) { await this.reloadConfig(); this.configChanged = false; }
+    return j;
+  }
+
   headers() { return this.key ? { 'x-tf-key': this.key, 'Content-Type': 'application/json' } : { 'Content-Type': 'application/json' }; }
 
   // Current view = confirmed state + my events that the server has not confirmed yet.
@@ -192,6 +206,8 @@ export class Store {
         }
         await this.pull();
         this.online = true;
+        // Website orders held back or a broken link to the website: shown as an alert on every tablet.
+        fetch('api/health', { headers: this.headers(), cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).then((h) => { if (h) { this.onlineInfo = h.online ? { held: h.online.held || [], error: h.online.lastError } : null; this.emitChange({}); } }).catch(() => {});
         // anything still in the outbox that the server already has is harmless: it de-duplicates by id
         this.emitChange({});
         this.flush();
@@ -217,7 +233,12 @@ export class Store {
     let st = this.base.state; let seq = this.base.seq; const mine = new Set(this.outbox.map((e) => e.id));
     const sys = [];
     for (const e of events) {
-      if (e.type.startsWith('sys.')) { sys.push(e); if (e.type === 'sys.config' && e.configVersion !== this.config?.configVersion) this.reloadConfig(); continue; }
+      if (e.type.startsWith('sys.')) {
+        sys.push(e);
+        if (e.type === 'sys.config' && e.configVersion !== this.config?.configVersion) this.reloadConfig();
+        if (e.type === 'sys.online') this.onlineInfo = { held: e.held || [], error: e.error || null };
+        continue;
+      }
       if (e.seq <= seq) continue;
       if (e.seq !== seq + 1) { this.pull().catch(() => {}); return; } // missed something: resync
       st = C.apply(this.config, st, e); seq = e.seq;

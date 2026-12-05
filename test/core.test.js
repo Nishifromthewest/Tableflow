@@ -447,3 +447,81 @@ test('menu editor: changes are checked, hidden dishes cannot be ordered, old lin
   const c4 = C.applyMenuChange(c3, { op: 'item.update', id: 'miso', fields: { hidden: null } });
   assert.equal('hidden' in c4.menu.items.find((i) => i.id === 'miso'), false);
 });
+
+// ---------- online orders (v0.5) ----------
+const onl = (p = {}) => ({ id: 'on' + (++n), type: 'online.order', at: '2026-12-05T17:00:00.000Z', device: 'online', staff: C.ONLINE_STAFF,
+  source: 'web', externalId: 'ORD-1', orderId: 'web:ORD-1', fulfil: 'takeaway', name: 'Lena', readyAt: '2026-12-05T17:30:00.000Z',
+  note: 'Pittig: medium', lines: [{ itemId: 'karaage', qty: 2 }, { itemId: 'salmon-nigiri', qty: 1 }], extTotal: 2900, ...p });
+
+test('online order: one event opens a takeaway order with menu prices and sends it to the kitchen', () => {
+  const s = run([onl()]);
+  const o = s.orders['web:ORD-1'];
+  assert.equal(o.type, 'takeaway'); assert.equal(o.name, 'Lena'); assert.equal(o.server, 'online');
+  assert.deepEqual(o.lines.map((l) => [l.itemId, l.unit, l.qty, l.status]), [['karaage', 1100, 2, 'sent'], ['salmon-nigiri', 700, 1, 'sent']]);
+  const ks = Object.values(s.tickets).filter((k) => k.orderId === o.id);
+  assert.deepEqual(ks.map((k) => k.station).sort(), ['kitchen', 'sushi']);
+  assert.ok(ks.every((k) => !k.held && k.label === 'Web · Lena' && k.online.note === 'Pittig: medium'));
+  assert.deepEqual(o.online.warnings, []);
+  assert.equal(C.onlineStatus(s, o.id), null);
+});
+
+test('online order: sent twice is cooked once, also after the end of service', () => {
+  let s = run([onl(), onl()]);
+  assert.equal(Object.values(s.tickets).length, 2);
+  const pilot = { ...config, pilotMode: 'kds-only' };
+  s = C.check(pilot, s, ev('order.close', { orderId: 'web:ORD-1' }));
+  s = C.check(pilot, s, ev('service.end', { staff: 'sam' }));
+  s = C.check(pilot, s, onl());
+  assert.equal(Object.keys(s.orders).length, 0);
+});
+
+test('online order: only the integration sends it, unknown dishes are refused, price differences are flagged', () => {
+  assert.throws(() => run([onl({ staff: 'ana' })]), /integration/);
+  assert.throws(() => run([onl({ lines: [{ itemId: 'pizza', qty: 1 }] })]), /Unknown menu item: pizza/);
+  assert.throws(() => run([onl({ orderId: 'web:OTHER' })]), /Bad order id/);
+  assert.throws(() => run([onl({ fulfil: 'dinein' })]), /takeaway or delivery/);
+  assert.throws(() => run([ev('order.open', { orderId: 'X', staff: 'online' })]), /only send orders/);
+  const s = run([onl({ extTotal: 2500 })]);
+  assert.deepEqual(s.orders['web:ORD-1'].online.priceDiff, { website: 2500, menu: 2900 });
+  assert.deepEqual(s.orders['web:ORD-1'].online.warnings, []);
+  const hidden = { ...config, menu: { ...config.menu, items: config.menu.items.map((i) => (i.id === 'karaage' ? { ...i, hidden: true } : i)) } };
+  const s2 = C.check(hidden, C.initialState(hidden), onl());
+  assert.match(s2.orders['web:ORD-1'].online.warnings[0], /hidden/);
+  assert.ok(C.validateConfig({ ...config, staff: [...config.staff, { id: 'online', name: 'X', role: 'server', pin: '5555' }] }).some((p) => /reserved/.test(p)));
+});
+
+test('online order status for the website: accepted, ready, done, cancelled', () => {
+  let s = run([onl()]);
+  const ks = Object.values(s.tickets).map((k) => k.id);
+  s = C.check(config, s, ev('ticket.bump', { ticketId: ks[0], staff: 'kitchen' }));
+  assert.equal(C.onlineStatus(s, 'web:ORD-1'), 'accepted');
+  for (const id of ks) while (!['ready', 'served'].includes(s.tickets[id].status)) s = C.check(config, s, ev('ticket.bump', { ticketId: id, staff: 'kitchen' }));
+  assert.equal(C.onlineStatus(s, 'web:ORD-1'), 'ready');
+  s = pay(s, { orderId: 'web:ORD-1', method: 'card', amount: 2900 });
+  assert.equal(C.onlineStatus(s, 'web:ORD-1'), 'done');
+  assert.equal(C.onlineStatus(s, 'nope'), null);
+});
+
+test('menu import from the website: adds, updates, new categories, keeps modifiers, hides only when asked', () => {
+  const exp = {
+    categories: [{ id: 'small', name: 'Small plates' }, { id: 'specials', name: { en: 'Specials', nl: 'Specials' } }],
+    items: [
+      { id: 'karaage', cat: 'small', name: 'Chicken karaage', price: 1200, vat: 'food', station: 'kitchen', course: 1, sub: 'x', online: true },
+      { id: 'edamame', ...config.menu.items.find((i) => i.id === 'edamame') },
+      { id: 'tuna-tataki', cat: 'specials', name: 'Tuna tataki', nameNl: 'Tonijn tataki', price: 1650, vat: 'food', station: 'kitchen', allergens: ['fish', 'soy', 'sesame'] },
+      { id: 'Bad Id', name: 'x', price: 1 },
+      { id: 'cents', cat: 'small', name: 'Euro price', price: 12.5, vat: 'food', station: 'kitchen' },
+      { id: 'nostation', cat: 'small', name: 'No station', price: 100, vat: 'food', station: 'grill' },
+    ],
+  };
+  const r = C.menuImportChanges(config, exp);
+  assert.deepEqual(r.counts, { add: 1, update: 1, hide: 0, categories: 1 });
+  assert.deepEqual(r.changes.find((c) => c.id === 'karaage').fields, { price: 1200 });
+  assert.deepEqual(r.skipped.map((x) => x.id), ['Bad Id', 'cents', 'nostation']);
+  const next = r.changes.reduce((c, ch) => C.applyMenuChange(c, ch), config);
+  assert.ok(next.menu.items.find((i) => i.id === 'edamame').groups); // modifiers kept
+  assert.equal(next.menu.categories.find((c) => c.id === 'specials').name, 'Specials');
+  const h = C.menuImportChanges(config, exp, { hideMissing: true });
+  assert.ok(h.counts.hide > 5);
+  assert.throws(() => C.menuImportChanges(config, {}), /no items/);
+});

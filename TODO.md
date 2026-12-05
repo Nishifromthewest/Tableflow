@@ -116,7 +116,9 @@ Last update: 5 Dec 2026 (v0.3.0, Satoshi, overnight sprint: see docs/platform-au
 - [x] Kitchen-screen pilot mode (`pilotMode: "kds-only"`): no payments, cash, hours or Z in TableFlow (QA TF-06)
 - [x] NANI pilot config built from the Ops menu import + HR staff ids (`NANI_Project_Upload/06_Operations_TableFlow_import/nani-pilot-config.json`, PINs still to set on site)
 - [ ] Pilot 1 = NANI (Gentplaats 3). Until certification: kitchen screen, floor and staff clock only, and the Vanhoffelen till stays the fiscal till. After certification: TableFlow + FDM 2.0 becomes NANI's till.
-- [ ] Decide with Webdev Zelda: online orders from naniantwerp.be flow into TableFlow as takeaway tickets (one kitchen screen, not two)
+- [x] Online orders from naniantwerp.be flow into TableFlow as takeaway tickets (v0.5, docs/online-orders.md; website side by Webdev Zelda)
+- [ ] On site: put `online.json` with the website's pull key in the data folder; test one order end to end
+- [ ] Import the website menu once the chef has checked the allergens
 - [ ] Hardware for the pilot (see the business plan): mini PC as server, 1 kitchen tablet, 1 kitchen printer
 - [ ] Load NANI's real menu, stations and tables into the config
 - [x] Pilot runbook (`docs/pilot-runbook.md`) and a Dutch staff card (project folder `14_IT_TableFlow/`), both drafts
@@ -129,7 +131,9 @@ Last update: 5 Dec 2026 (v0.3.0, Satoshi, overnight sprint: see docs/platform-au
 - [ ] Cloud back office: menu editor, reports across days, several locations (P1)
 - [ ] Inventory: ingredient tracking, recipe costing, stock alerts (P1)
 - [ ] QR ordering and pay-at-table (P1)
-- [ ] Online ordering: pickup, delivery (P1)
+- [x] Online orders in (v0.5): push with integration keys, pull from a website, status back, menu import
+- [ ] Sold-out sync to the website during service
+- [ ] Productize for other restaurants: onboarding script (tenant + menu import + keys), pricing page, support runbook (P1)
 - [ ] Reservations and waitlist, or integration with Zenchef (P1)
 - [ ] Loyalty program (P2)
 - [ ] Supplier management and purchase orders (P2)

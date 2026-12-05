@@ -363,3 +363,120 @@ test('menu editor over the API: manager only, saved, survives a restart, pushed 
   assert.deepEqual(st.orders.MEN.lines.map((l) => l.unit), [1100]);
   assert.equal((await second.call('/api/config', { key: K })).body.menu.items.find((i) => i.id === 'karaage').price, 1250);
 });
+
+// ---------- online orders (v0.5) ----------
+const webOrder = (p = {}) => ({ source: 'web', externalId: 'ORD-261205-A1B2C', createdAt: new Date().toISOString(), type: 'takeaway',
+  customer: { name: 'Lena' }, readyAt: new Date(Date.now() + 1800e3).toISOString(), note: 'Pittig: medium',
+  lines: [{ itemId: 'karaage', name: 'Kip karaage', qty: 2, unitPrice: 1100 }], total: 2200, status: 'new', ...p });
+
+test('online orders pushed with an integration key: manager makes the key, one door only, dedupe, unknown dishes', async () => {
+  const dir = tmp();
+  const K = 'restaurant-key-9';
+  const { call } = await start({ dataDir: dir, singleKey: K, onlinePull: false });
+  const sam = (await call('/api/login', { key: K, method: 'POST', body: { pin: '9999' } })).body.token;
+  const ana = (await call('/api/login', { key: K, method: 'POST', body: { pin: '1111' } })).body.token;
+  assert.equal((await call('/api/integrations/create', { key: K, method: 'POST', body: { name: 'website', token: ana } })).status, 403);
+  const mk = await call('/api/integrations/create', { key: K, method: 'POST', body: { name: 'website', token: sam } });
+  const IK = mk.body.integrationKey; assert.match(IK, /^int_/);
+  assert.equal(fs.readFileSync(path.join(dir, 'integrations.json'), 'utf8').includes(IK), false); // stored hashed
+  const bearer = (body) => ({ method: 'POST', body, headers: { authorization: `Bearer ${IK}` } });
+  // the integration key opens nothing else
+  assert.equal((await call('/api/state', { headers: { authorization: `Bearer ${IK}` } })).status, 403);
+  assert.equal((await call('/api/events', bearer({ events: [] }))).status, 403);
+  // tablets and the restaurant key cannot hand in online orders, not even as a raw event
+  assert.equal((await call('/api/online/orders', { key: K, method: 'POST', body: { order: webOrder() } })).status, 403);
+  const raw = await call('/api/events', { key: K, method: 'POST', body: { events: [ev('online.order', { staff: 'online', source: 'web', externalId: 'X', orderId: 'web:X', fulfil: 'takeaway', lines: [{ itemId: 'karaage', qty: 1 }] })] } });
+  assert.match(raw.body.rejected[0].msg, /integration key/);
+  // in, once
+  let r = await call('/api/online/orders', bearer({ order: webOrder() }));
+  assert.equal(r.status, 200); assert.equal(r.body.orderId, 'web:ORD-261205-A1B2C'); assert.equal(r.body.duplicate, false);
+  r = await call('/api/online/orders', bearer({ order: webOrder() }));
+  assert.equal(r.body.duplicate, true);
+  const st = (await call('/api/state', { key: K })).body.state;
+  const o = st.orders['web:ORD-261205-A1B2C'];
+  assert.equal(o.lines[0].unit, 1100); assert.equal(o.name, 'Lena');
+  assert.equal(JSON.stringify(st).includes('@'), false); // no e-mail stored
+  assert.equal(Object.values(st.tickets).filter((k) => k.orderId === o.id).length, 1);
+  // unknown dish: 422 with the ids, nothing stored
+  r = await call('/api/online/orders', bearer({ order: webOrder({ externalId: 'ORD-2', lines: [{ itemId: 'pizza', qty: 1 }] }) }));
+  assert.equal(r.status, 422); assert.deepEqual(r.body.unknown, ['pizza']);
+  // revoked: the key stops at once
+  await call('/api/integrations/revoke', { key: K, method: 'POST', body: { name: 'website', token: sam } });
+  assert.equal((await call('/api/online/orders', bearer({ order: webOrder({ externalId: 'ORD-3' }) }))).status, 401);
+});
+
+test('online orders in the kitchen-screen pilot, and menu import over the API (preview, then apply)', async () => {
+  const dir = tmp();
+  const cfg = JSON.parse(JSON.stringify(baseConfig)); cfg.pilotMode = 'kds-only';
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify(cfg));
+  const K = 'restaurant-key-9';
+  const { call } = await start({ dataDir: dir, singleKey: K, onlinePull: false });
+  const sam = (await call('/api/login', { key: K, method: 'POST', body: { pin: '9999' } })).body.token;
+  const exp = { categories: [], items: [{ id: 'karaage', cat: 'small', name: 'Chicken karaage', price: 1200, vat: 'food', station: 'kitchen', course: 1 }, { id: 'buta-kakuni', cat: 'small', name: 'Buta kakuni', price: 900, vat: 'food', station: 'kitchen' }] };
+  const pv = await call('/api/menu/import', { key: K, method: 'POST', body: { menu: exp, token: sam } });
+  assert.equal(pv.body.preview, true); assert.deepEqual(pv.body.counts, { add: 1, update: 1, hide: 0, categories: 0 });
+  assert.equal((await call('/api/config', { key: K })).body.menu.items.find((i) => i.id === 'karaage').price, 1100); // preview changes nothing
+  const ap = await call('/api/menu/import', { key: K, method: 'POST', body: { menu: exp, token: sam, apply: true } });
+  assert.equal(ap.body.ok, true);
+  assert.equal((await call('/api/config', { key: K })).body.menu.items.find((i) => i.id === 'karaage').price, 1200);
+  const IK = (await call('/api/integrations/create', { key: K, method: 'POST', body: { name: 'website', token: sam } })).body.integrationKey;
+  const r = await call('/api/online/orders', { method: 'POST', headers: { authorization: `Bearer ${IK}` }, body: { order: webOrder({ lines: [{ itemId: 'buta-kakuni', qty: 3 }], total: 2700 }) } });
+  assert.equal(r.status, 200);
+  const st = (await call('/api/state', { key: K })).body.state;
+  assert.equal(st.orders['web:ORD-261205-A1B2C'].lines[0].unit, 900);
+});
+
+test('website pull: new orders in, unknown dishes held and retried, kitchen progress posted back, old history skipped', async () => {
+  const dir = tmp();
+  const K = 'restaurant-key-9';
+  fs.writeFileSync(path.join(dir, 'online.json'), JSON.stringify({ feedUrl: 'https://site.test/staff/api/tableflow-orders.php', statusUrl: 'https://site.test/staff/api/tableflow-status.php', key: 'pull-key-0123456789' }));
+  const feed = [
+    webOrder({ externalId: 'OLD', createdAt: '2026-01-01T12:00:00.000Z' }),               // history: skipped on the first run
+    webOrder({ externalId: 'DONE', status: 'done' }),                                       // finished on the website: skipped
+    webOrder({ externalId: 'A' }),
+    webOrder({ externalId: 'B', lines: [{ itemId: 'buta-kakuni', qty: 1 }] }),                // unknown in TableFlow: held
+  ];
+  const posted = []; const seenAuth = new Set();
+  const fakeFetch = async (u, opts = {}) => {
+    const url = new URL(u); seenAuth.add(opts.headers?.Authorization);
+    if (url.pathname.endsWith('tableflow-orders.php')) {
+      const since = Number(url.searchParams.get('since') || 0);
+      return new Response(JSON.stringify({ orders: feed.slice(since), cursor: String(feed.length) }), { status: 200 });
+    }
+    posted.push(JSON.parse(opts.body));
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+  const { app, call } = await start({ dataDir: dir, singleKey: K, onlinePull: false, fetch: fakeFetch });
+  const t = app.reg.tenants.get('default');
+  await t.onlinePull.tick();
+  let st = (await call('/api/state', { key: K })).body.state;
+  assert.deepEqual(Object.keys(st.orders), ['web:A']);
+  assert.deepEqual(t.onlinePull.status().held.map((h) => [h.externalId, h.unknown]), [['B', ['buta-kakuni']]]);
+  assert.deepEqual([...seenAuth], ['Bearer pull-key-0123456789']);
+  assert.ok((await call('/api/health', { key: K })).body.online.held.length === 1);
+  // the manager adds the dish: the held order goes through on the next round
+  const sam = (await call('/api/login', { key: K, method: 'POST', body: { pin: '9999' } })).body.token;
+  await call('/api/menu', { key: K, method: 'POST', body: { token: sam, changes: [{ op: 'item.add', item: { id: 'buta-kakuni', cat: 'small', name: 'Buta kakuni', price: 900, vat: 'food', station: 'kitchen' } }] } });
+  // kitchen starts A, then makes it ready
+  const ka = Object.values(st.tickets).find((k) => k.orderId === 'web:A').id;
+  await call('/api/events', { key: K, method: 'POST', body: { events: [ev('ticket.bump', { ticketId: ka, staff: 'kitchen' })] } });
+  await t.onlinePull.tick();
+  st = (await call('/api/state', { key: K })).body.state;
+  assert.ok(st.orders['web:B']);
+  assert.equal(t.onlinePull.status().held.length, 0);
+  assert.deepEqual(posted, [{ externalId: 'A', status: 'accepted' }]);
+  await call('/api/events', { key: K, method: 'POST', body: { events: [ev('ticket.bump', { ticketId: ka, staff: 'kitchen' })] } });
+  await t.onlinePull.tick(); await t.onlinePull.tick(); // second round sends nothing new
+  assert.deepEqual(posted.slice(1), [{ externalId: 'A', status: 'ready' }]);
+  // cursor kept across a restart: nothing is taken in twice
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'online-pull.json'), 'utf8')).cursor, '4');
+});
+
+test('website pull refuses plain http to another host and short keys', async () => {
+  const { readPullConfig } = await import('../server/online.js');
+  const d = tmp();
+  fs.writeFileSync(path.join(d, 'online.json'), JSON.stringify({ feedUrl: 'http://site.test/a', statusUrl: 'https://site.test/b', key: 'pull-key-0123456789' }));
+  assert.throws(() => readPullConfig(d), /https/);
+  fs.writeFileSync(path.join(d, 'online.json'), JSON.stringify({ feedUrl: 'https://site.test/a', statusUrl: 'https://site.test/b', key: 'short' }));
+  assert.throws(() => readPullConfig(d), /key/);
+});
