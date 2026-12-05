@@ -139,7 +139,7 @@ test('guards: sold out, void needs reason, cannot pay unsent, cannot close day w
   s = run([ev('order.send', { orderId: 'O3' })], s);
   assert.throws(() => run([ev('line.void', { orderId: 'O3', lineId: k.lineId })], s), /reason/);
   assert.throws(() => run([ev('order.open', { orderId: 'O4', tableId: 5 })], s), /already/);
-  assert.throws(() => run([ev('day.close')], s), /open order/);
+  assert.throws(() => run([ev('day.close', { staff: 'sam' })], s), /open order/);
   s = run([ev('line.void', { orderId: 'O3', lineId: k.lineId, reason: 'Guest left', approvedBy: 'sam' })], s);
   assert.equal(C.orderTotals(config, s.orders[O3()]).total, 0);
   assert.equal(s.voids.length, 1);
@@ -177,4 +177,234 @@ test('move order to another table', () => {
   assert.equal(C.tableStatus(s, 3), 'available');
   assert.equal(C.tableStatus(s, 4), 'occupied');
   assert.equal(Object.values(s.tickets)[0].label, 'T4');
+});
+
+// ---------- v0.3: permissions, validation, refunds, cash rounding, reports ----------
+
+test('permissions: kitchen cannot take orders, managers close the day, sent voids need a manager', () => {
+  assert.throws(() => run([ev('order.open', { orderId: 'K1', tableId: 1, staff: 'kitchen' })]), /Kitchen staff/);
+  assert.throws(() => run([ev('order.open', { orderId: 'K2', tableId: 1, staff: 'nobody' })]), /Unknown staff/);
+  assert.throws(() => run([ev('day.close', { staff: 'ana' })]), /manager/);
+  assert.equal(run([ev('day.close', { staff: 'ana', approvedBy: 'sam' })]).zReports.length, 1);
+  assert.throws(() => run([ev('day.close', { staff: 'ana', approvedBy: 'ghost' })]), /approver/);
+  const k = line('karaage');
+  let s = run([ev('order.open', { orderId: 'V1', tableId: 6 }), ev('lines.add', { orderId: 'V1', lines: [k] }), ev('order.send', { orderId: 'V1' })]);
+  assert.throws(() => run([ev('line.void', { orderId: 'V1', lineId: k.lineId, reason: 'x' })], s), /manager/);
+  assert.throws(() => run([ev('line.void', { orderId: 'V1', lineId: k.lineId, reason: 'x', approvedBy: 'marc' })], s), /manager/);
+  s = run([ev('line.void', { orderId: 'V1', lineId: k.lineId, reason: 'x', approvedBy: 'sam' })], s);
+  assert.equal(s.voids.length, 1);
+  // the kitchen can still bump and 86
+  s = run([ev('item.soldout', { itemId: 'miso', soldOut: true, staff: 'kitchen' })], s);
+  assert.equal(s.soldOut.miso, true);
+});
+
+test('validation: bad events and bad money are rejected', () => {
+  assert.equal(C.validateEvent(ev('order.open', { orderId: 'A' })), null);
+  assert.match(C.validateEvent({ ...ev('order.open'), type: 'nope' }), /Unknown event type/);
+  assert.match(C.validateEvent({ ...ev('order.open'), id: '../../x' }), /Bad event id/);
+  assert.match(C.validateEvent({ ...ev('order.open'), at: 'yesterday' }), /time/);
+  assert.match(C.validateEvent({ ...ev('order.open'), device: 'a b' }), /device/);
+  assert.match(C.validateEvent([]), /Malformed/);
+  assert.throws(() => run([ev('drawer.open', { float: -100 })]), /float/);
+  assert.throws(() => run([ev('drawer.open', { float: 12.5 })]), /float/);
+  let s = run([ev('order.open', { orderId: 'B', tableId: 8 })]);
+  assert.throws(() => run([ev('order.covers', { orderId: 'B', covers: -2 })], s), /guests/);
+  const bad = { ...line('miso'), qty: 1.5 };
+  assert.throws(() => run([ev('lines.add', { orderId: 'B', lines: [bad] })], s), /Bad line/);
+  const neg = { ...line('miso'), unit: -500 };
+  assert.throws(() => run([ev('lines.add', { orderId: 'B', lines: [neg] })], s), /Bad line/);
+  s = run([ev('lines.add', { orderId: 'B', lines: [line('miso')] }), ev('order.send', { orderId: 'B' })], s);
+  const pm = C.preparePayment(config, s, { orderId: 'B', device: 'POS1', method: 'card', at: '2026-12-05T20:00:00.000Z', paymentId: 'PB', staff: 'ana' });
+  assert.throws(() => C.check(config, s, ev('payment.add', { ...pm, amount: pm.amount - 100 })), /match/);
+  assert.throws(() => C.check(config, s, ev('payment.add', { ...pm, method: 'bitcoin' })), /method/);
+  assert.throws(() => C.check(config, s, ev('payment.add', { ...pm, device: 'POS2' })), /device/);
+});
+
+test('config validation: shipped config is clean, broken configs are caught', () => {
+  assert.deepEqual(C.validateConfig(config), []);
+  const broken = JSON.parse(JSON.stringify(config));
+  broken.staff.push({ id: 'ana', role: 'chef', pin: '1111' });
+  broken.menu.items[0].vat = 'luxury';
+  broken.menu.items[1].allergens = ['gluten', 'unicorn'];
+  broken.menu.items[2].price = 9.5;
+  const p = C.validateConfig(broken).join('\n');
+  for (const want of ['duplicate id', 'unknown role', 'PIN is used twice', 'unknown VAT class', 'unknown allergen unicorn', 'whole cents']) assert.ok(p.includes(want), want);
+});
+
+test('allergens travel with the line to the kitchen ticket', () => {
+  const cfg = JSON.parse(JSON.stringify(config));
+  cfg.menu.items.find((i) => i.id === 'karaage').allergens = ['gluten', 'egg'];
+  const l = C.buildLine(cfg, cfg.menu.items.find((i) => i.id === 'karaage'), { lineId: 'AL1' });
+  assert.deepEqual(l.allergens, ['gluten', 'egg']);
+  assert.equal('allergens' in C.buildLine(cfg, cfg.menu.items.find((i) => i.id === 'miso'), { lineId: 'AL2' }), false);
+});
+
+test('cash rounding to 5 cents: VAT on the real amount, drawer gets the rounded cash', () => {
+  assert.equal(C.roundCash(1001, 5), 1000); assert.equal(C.roundCash(1002, 5), 1000);
+  assert.equal(C.roundCash(1003, 5), 1005); assert.equal(C.roundCash(1007, 5), 1005);
+  assert.equal(C.roundCash(1008, 5), 1010); assert.equal(C.roundCash(1003, 1), 1003);
+  const cfg = { ...config, cashRounding: 5 };
+  cfg.menu = { ...config.menu, items: [...config.menu.items, { id: 'odd', cat: config.menu.items[0].cat, name: 'Odd', price: 1003, vat: 'food', station: 'kitchen', course: 1 }] };
+  const odd = C.buildLine(cfg, cfg.menu.items.at(-1), { lineId: 'R1' });
+  let s = C.initialState(cfg);
+  for (const e of [ev('drawer.open', { float: 0 }), ev('order.open', { orderId: 'R', tableId: 9 }), ev('lines.add', { orderId: 'R', lines: [odd] }), ev('order.send', { orderId: 'R' })]) s = C.check(cfg, s, e);
+  const card = C.preparePayment(cfg, s, { orderId: 'R', device: 'POS1', method: 'card', at: 'x', paymentId: 'RC', staff: 'ana' });
+  assert.equal(card.rounding, 0);
+  const pm = C.preparePayment(cfg, s, { orderId: 'R', device: 'POS1', method: 'cash', tendered: 2000, at: '2026-12-05T20:00:00.000Z', paymentId: 'RP', staff: 'ana' });
+  assert.equal(pm.amount, 1003); assert.equal(pm.rounding, 2); assert.equal(pm.change, 995);
+  s = C.check(cfg, s, ev('payment.add', pm));
+  assert.equal(s.orders.R.status, 'closed');
+  assert.equal(s.receipts[0].byRate[0].gross, 1003);
+  s = C.check(cfg, s, ev('drawer.close', { counted: 1005 }));
+  assert.equal(s.drawerLog[0].variance, 0);
+  assert.equal(C.buildReport(cfg, s).rounding, 2);
+});
+
+test('refunds: negative receipt in the chain, VAT reversed, never more than paid, manager only', () => {
+  const o = 'RF';
+  let s = run([ev('order.open', { orderId: o, tableId: 10 }), ev('lines.add', { orderId: o, lines: [line('karaage'), line('asahi')] }), ev('order.send', { orderId: o })]);
+  s = pay(s, { orderId: o, method: 'card' });
+  const orig = s.receipts[0];
+  assert.equal(orig.amount, 1700);
+  const ctx = { device: 'POS1', at: '2026-12-05T21:00:00.000Z', staff: 'ana', approvedBy: 'sam', reason: 'Cold dish' };
+  const part = C.prepareRefund(config, s, { ...ctx, receiptNo: orig.no, amount: 1100, refundId: 'F1' });
+  assert.throws(() => C.check(config, s, ev('payment.refund', { ...part, approvedBy: null })), /manager/);
+  assert.throws(() => C.check(config, s, ev('payment.refund', { ...part, reason: '' })), /reason/);
+  s = C.check(config, s, ev('payment.refund', { ...part, approvedBy: 'sam' }));
+  const rr = s.receipts.at(-1);
+  assert.equal(rr.amount, -1100); assert.equal(rr.kind, 'refund'); assert.equal(rr.refundOf, orig.no);
+  assert.equal(rr.prevHash, orig.hash);
+  assert.equal(rr.byRate.reduce((a, b) => a + b.gross, 0), -1100);
+  assert.deepEqual(C.verifyChain(s.receipts), []);
+  assert.throws(() => C.prepareRefund(config, s, { ...ctx, receiptNo: orig.no, amount: 700, refundId: 'F2' }), /More than/);
+  const rest = C.prepareRefund(config, s, { ...ctx, receiptNo: orig.no, refundId: 'F3' });
+  assert.equal(rest.amount, 600);
+  s = C.check(config, s, ev('payment.refund', { ...rest, approvedBy: 'sam' }));
+  // VAT per rate is back to zero across the original and both refunds
+  const rep = C.buildReport(config, s);
+  assert.equal(rep.gross, 0);
+  for (const b of rep.byRate) { assert.equal(b.gross, 0); assert.equal(b.vat, 0); }
+  assert.deepEqual(rep.refunds, { count: 2, amount: 1700 });
+  assert.throws(() => C.prepareRefund(config, s, { ...ctx, receiptNo: orig.no, refundId: 'F4' }), /Nothing to refund/);
+  // the original receipt is untouched
+  assert.deepEqual(s.receipts[0], orig);
+});
+
+test('report hours use the restaurant time zone, period report adds up days', () => {
+  assert.equal(C.hourOf('2026-12-05T18:30:00.000Z'), 19); // CET in winter
+  assert.equal(C.hourOf('2026-07-05T18:30:00.000Z'), 20); // CEST in summer
+  const days = [];
+  let s = C.initialState(config);
+  for (let d = 0; d < 3; d++) {
+    const o = 'D' + d;
+    s = run([ev('order.open', { orderId: o, tableId: 1, covers: 2 }), ev('lines.add', { orderId: o, lines: [line('karaage')] }), ev('order.send', { orderId: o })], s);
+    s = pay(s, { orderId: o, method: d === 1 ? 'cash' : 'card' });
+    s = run([ev('day.close', { staff: 'sam' })], s);
+    days.push(s.zReports.at(-1));
+  }
+  const m = C.mergeReports(days);
+  assert.equal(m.days, 3); assert.equal(m.fromZ, 1); assert.equal(m.toZ, 3);
+  assert.equal(m.gross, 3300); assert.equal(m.covers, 6); assert.equal(m.avgPerDay, 1100);
+  assert.equal(m.byMethod.find((x) => x.method === 'cash').amount, 1100);
+  assert.equal(m.topItems[0].qty, 3);
+  assert.equal(m.byRate.reduce((a, b) => a + b.gross, 0), 3300);
+});
+
+test('payment.add rejects receipts that do not match the payment', () => {
+  const o = 'OQA';
+  let s = run([ev('order.open', { orderId: o, tableId: 7 }), ev('lines.add', { orderId: o, lines: [line('karaage')] }), ev('order.send', { orderId: o })]);
+  const pm = C.preparePayment(config, s, { orderId: o, device: 'POS1', method: 'cash', at: '2026-12-05T19:00:00Z', paymentId: 'PQA', staff: 'ana' });
+  const rehash = (r) => { r.hash = C.sha256(r.prevHash + '|' + JSON.stringify({ ...r, hash: undefined, prevHash: undefined })); return r; };
+  const neg = structuredClone(pm); neg.amount = -500;
+  assert.throws(() => C.check(config, s, ev('payment.add', neg)), /positive/);
+  const low = structuredClone(pm); low.receipt.amount = 1; low.receipt.byRate = [{ rate: 12, net: 1, vat: 0, gross: 1 }]; rehash(low.receipt);
+  assert.throws(() => C.check(config, s, ev('payment.add', low)), /does not match/);
+  const vat = structuredClone(pm); vat.receipt.byRate[0].gross += 1; rehash(vat.receipt);
+  assert.throws(() => C.check(config, s, ev('payment.add', vat)), /add up/);
+  const hash = structuredClone(pm); hash.receipt.staff = 'marc';
+  assert.throws(() => C.check(config, s, ev('payment.add', hash)), /hash/);
+  s = C.check(config, s, ev('payment.add', pm));
+  assert.equal(s.orders[o].status, 'closed');
+});
+
+test('TF-05: two tablets pay the same bill offline; the next payment is renumbered, not lost', () => {
+  const o1 = 'TW1'; const o2 = 'TW2';
+  let s = run([ev('order.open', { orderId: o1, tableId: 11 }), ev('lines.add', { orderId: o1, lines: [line('miso')] }), ev('order.send', { orderId: o1 }),
+    ev('order.open', { orderId: o2, tableId: 12 }), ev('lines.add', { orderId: o2, lines: [line('karaage')] }), ev('order.send', { orderId: o2 })]);
+  // POS1 is offline: it pays O1 and then O2 on its own copy of the state.
+  const off = { device: 'POS1', staff: 'ana', at: '2026-12-05T20:00:00.000Z' };
+  const p1 = C.preparePayment(config, s, { ...off, orderId: o1, method: 'card', paymentId: 'TWP1' });
+  const sOff = C.check(config, s, ev('payment.add', p1));
+  const p2 = C.preparePayment(config, sOff, { ...off, orderId: o2, method: 'card', paymentId: 'TWP2' });
+  assert.equal(p2.receipt.no, 'POS1-000002');
+  // Meanwhile POS2 paid O1 on the server.
+  s = C.check(config, s, ev('payment.add', { ...C.preparePayment(config, s, { device: 'POS2', staff: 'marc', at: off.at, orderId: o1, method: 'cash', paymentId: 'TWX' }), device: 'POS2', staff: 'marc' }));
+  // POS1 comes back: its O1 payment is rejected and kept, its O2 payment is accepted as POS1-000001.
+  s = C.apply(config, s, ev('payment.add', p1));
+  assert.equal(s.rejectedPayments.length, 1);
+  assert.equal(s.rejectedPayments[0].amount, p1.amount);
+  s = C.apply(config, s, ev('payment.add', p2));
+  assert.equal(s.orders[o2].status, 'closed');
+  const r = s.receipts.find((x) => x.orderId === o2);
+  assert.equal(r.no, 'POS1-000001'); assert.equal(r.renumberedFrom, 'POS1-000002');
+  assert.deepEqual(C.verifyChain(s.receipts), []);
+  const rep = C.buildReport(config, s);
+  assert.equal(rep.rejectedPayments.length, 1);
+  assert.deepEqual(rep.renumbered, [{ no: 'POS1-000001', printedAs: 'POS1-000002' }]);
+  assert.equal(rep.receiptRanges.length, 2);
+  // A manager notes how it was sorted out.
+  assert.throws(() => run([ev('rejected.resolve', { rejectedId: s.rejectedPayments[0].id, note: 'Refunded on card' })], s), /manager/);
+  s = run([ev('rejected.resolve', { rejectedId: s.rejectedPayments[0].id, note: 'Refunded on card', approvedBy: 'sam' })], s);
+  assert.equal(s.rejectedPayments[0].resolved.by, 'sam');
+});
+
+test('TF-04: order lines are rebuilt from the menu', () => {
+  let s = run([ev('order.open', { orderId: 'PR', tableId: 21 })]);
+  const l = line('karaage');
+  for (const bad of [{ ...l, unit: 1 }, { ...l, name: 'Free sake' }, { ...l, vatClass: 'food', itemId: 'asahi', name: 'Asahi' }, { ...l, itemId: 'ghost' }, { ...l, course: 7 }, { ...l, station: 'bar' }]) {
+    assert.throws(() => run([ev('lines.add', { orderId: 'PR', lines: [{ ...bad, lineId: 'B' + (++n) }] })], s));
+  }
+  s = run([ev('lines.add', { orderId: 'PR', lines: [{ ...l, extra: 'junk', status: 'void' }] })], s);
+  assert.equal(s.orders.PR.lines[0].extra, undefined);
+  assert.equal(s.orders.PR.lines[0].status, 'pending');
+  // course can be changed by staff (e.g. a starter served as a main)
+  s = run([ev('lines.add', { orderId: 'PR', lines: [line('karaage', { course: 2 })] })], s);
+  assert.equal(s.orders.PR.lines[1].course, 2);
+});
+
+test('TF-06: kitchen-screen pilot refuses money and hours, closes bills as paid on the main till', () => {
+  const cfg = { ...config, pilotMode: 'kds-only' };
+  assert.deepEqual(C.validateConfig(cfg), []);
+  const go = (evs, st = C.initialState(cfg)) => evs.reduce((x, e) => C.check(cfg, x, e), st);
+  let s = go([ev('order.open', { orderId: 'K', tableId: 22 }), ev('lines.add', { orderId: 'K', lines: [line('miso')] }), ev('order.send', { orderId: 'K' })]);
+  assert.throws(() => C.preparePayment(cfg, s, { orderId: 'K', device: 'POS1', method: 'card', at: 'x', paymentId: 'KP', staff: 'ana' }) && C.check(cfg, s, ev('payment.add', C.preparePayment(cfg, s, { orderId: 'K', device: 'POS1', method: 'card', at: 'x', paymentId: 'KP', staff: 'ana' }))), /main till/);
+  for (const t of ['drawer.open', 'clock.in', 'day.close']) assert.throws(() => go([ev(t, { float: 0, staff: 'sam' })], s), /main till/);
+  assert.throws(() => go([ev('service.end', { staff: 'sam' })], s), /open order/);
+  s = go([ev('order.close', { orderId: 'K' })], s);
+  assert.equal(s.orders.K.status, 'closed'); assert.equal(s.orders.K.settledElsewhere, true);
+  assert.equal(C.tableStatus(s, 22), 'available');
+  assert.throws(() => go([ev('service.end', { staff: 'ana' })], s), /manager/);
+  s = go([ev('service.end', { staff: 'sam' })], s);
+  assert.deepEqual(s.orders, {}); assert.deepEqual(s.tickets, {});
+  assert.equal(s.receipts.length, 0);
+  // and outside the pilot these two events do not exist
+  assert.throws(() => run([ev('service.end', { staff: 'sam' })]), /Only in the kitchen-screen pilot/);
+});
+
+test('sessions needed, public config hides PINs', () => {
+  let s = run([ev('order.open', { orderId: 'SN', tableId: 23 }), ev('lines.add', { orderId: 'SN', lines: [line('miso')] })]);
+  const lid = s.orders.SN.lines[0].lineId;
+  assert.equal(C.sessionNeeded(config, s, ev('line.void', { orderId: 'SN', lineId: lid })), null);
+  s = run([ev('order.send', { orderId: 'SN' })], s);
+  assert.equal(C.sessionNeeded(config, s, ev('line.void', { orderId: 'SN', lineId: lid })), 'manager');
+  assert.equal(C.sessionNeeded(config, s, ev('clock.in')), 'staff');
+  assert.equal(C.sessionNeeded(config, s, ev('day.close')), 'manager');
+  assert.equal(C.sessionNeeded(config, s, ev('ticket.bump')), null);
+  const pub = C.publicConfig(config);
+  assert.equal(JSON.stringify(pub).includes('"pin"'), false);
+  assert.equal(pub.staff.length, config.staff.length);
+  // config with hashed PINs validates
+  const hashed = JSON.parse(JSON.stringify(config));
+  for (const st of hashed.staff) { st.pinHash = C.pinHash(hashed, st.pin); delete st.pin; }
+  assert.deepEqual(C.validateConfig(hashed), []);
 });

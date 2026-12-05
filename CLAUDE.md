@@ -20,9 +20,9 @@ tableflow-mvp/
 ├── TODO.md            # roadmap and task list (source of truth for progress)
 ├── README.md          # how to run, what works
 ├── package.json       # npm start / npm test (no dependencies)
-├── app/               # v0.2 tablet app (PWA): index.html, app.js (UI), store.js (sync), core.js (logic), data/config.json
-├── server/            # sync server + ESC/POS printing (Node, no deps)
-├── test/              # node --test (core logic)
+├── app/               # tablet app (PWA): index.html, app.js (UI), store.js (sync), core.js (logic), data/config.json
+├── server/            # sync server, tenants, PIN sessions, backup, ESC/POS printing (Node, no deps)
+├── test/              # node --test (core + server), e2e/browser.mjs (Playwright)
 ├── docs/              # ADRs and compliance notes
 └── prototype/
     └── index.html     # v0.1 click-through demo (reference only)
@@ -95,23 +95,29 @@ Rules for changes:
 - When unsure about a requirement, ask. Do not guess on payments or tax logic.
 - Keep responses concise and actionable.
 
-## State of the code (5 Dec 2026, v0.2.0)
+## State of the code (5 Dec 2026, v0.3.0)
 
-- **v0.1 prototype** (`prototype/index.html`) had these bugs, all fixed in v0.2:
-  - VAT was added on top of VAT-inclusive prices, so totals were 21% too high.
-  - Orders could be sent without a table.
-  - Ticket ids collided.
-  - The sidebar went stale after sending.
-  - Inline handlers broke on names with quotes (an XSS risk).
-  - Timers were static, the payment method was ignored, split did nothing, and nothing was saved.
-- **v0.2** (`app/` + `server/`) is a working system. See README.md for the feature list.
-  - Tested by 11 unit tests (`npm test`).
-  - Two browser end-to-end runs: POS + kitchen screen live sync, offline order then resync, void with manager PIN, split by seat and by item, cash change, drawer variance, Z-close with archive, server restart persistence.
+- v0.1 prototype bugs were all fixed in v0.2. v0.2 was the first working system.
+- v0.3 (PR 2, overnight sprint) adds:
+  - Several restaurants per server (`server/app.js`, `server/tenant.js`, `docs/adr-002-tenancy.md`).
+  - PINs checked on the server, with sessions for sensitive events.
+  - Role checks in the reducer.
+  - Prices rebuilt from the menu.
+  - Refunds, cash rounding, allergens, period reports.
+  - Rejected-payment handling.
+  - Kitchen-screen pilot mode.
+  - Backup.
+- Audit of every module: `docs/platform-audit.md`.
+- Tests:
+  - `npm test`: 33 tests (core + server over HTTP).
+  - `NODE_PATH=$(npm root -g) node test/e2e/browser.mjs [pilot]`: browser run, 14/14 and 10/10.
+- Every new event type also needs a line in `C.sessionNeeded` if it touches money, hours or manager rights, and a test in `test/core.test.js` or `test/server.test.js`.
 - The receipt says "GEEN GELDIG BTW-KASTICKET" while `fiscalMode` is `training`. Never change that to `certified` without real GKS certification.
+- The NANI pilot runs with `pilotMode: "kds-only"`. TableFlow never registers money next to the certified Vanhoffelen till.
 
 ## Next steps
 See TODO.md. In short:
-1. Pilot at NANI as an add-on next to the certified Vanhoffelen till (kitchen screen, floor, staff), not as the fiscal till.
+1. Pilot at NANI with `pilotMode: "kds-only"` next to the certified Vanhoffelen till (kitchen screen and floor only), not as the fiscal till.
 2. Card terminal integration.
 3. Menu and floor editor screens.
 4. Decide the GKS certification route.

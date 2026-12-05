@@ -24,6 +24,8 @@ export class Store {
     this.lastError = null;
     this.sending = false;
     this.key = LS.get('key', '');
+    this.needsKey = false;
+    this.rejected = LS.get('rejected', []); // my events the server refused (shown to staff until dismissed)
   }
 
   on(fn) { this.listeners.add(fn); return () => this.listeners.delete(fn); }
@@ -33,13 +35,18 @@ export class Store {
     // Config: from the server if there is one, else the copy that ships with the app.
     let cfg = null;
     if (globalThis.TF_DEMO) { this.mode = 'local'; cfg = globalThis.TF_CONFIG; } // single-file demo build
+    // A key can be handed over once in the link (…/?key=…): it is saved and removed from the address bar.
+    const urlKey = new URL(location.href).searchParams.get('key');
+    if (urlKey) { this.setKey(urlKey); history.replaceState(null, '', location.pathname); }
     if (!cfg && this.mode !== 'local') {
       try {
         const r = await fetch('api/config', { headers: this.headers(), cache: 'no-store' });
         if (r.ok) { cfg = await r.json(); this.mode = 'server'; LS.set('mode', 'server'); }
+        else if (r.status === 401) { this.mode = 'server'; this.needsKey = true; }
       } catch { /* offline or no server */ }
     }
     if (!cfg) cfg = LS.get('config', null);
+    if (!cfg && this.needsKey) { this.emitChange({}); return; } // the app asks for the key
     if (!cfg) cfg = await (await fetch('data/config.json')).json();
     if (this.mode === 'auto') { this.mode = 'local'; }
     this.config = cfg; LS.set('config', cfg);
@@ -57,9 +64,16 @@ export class Store {
   }
 
   // Validate against the current view, then record. Throws with a readable message on a mistake.
+  // ctx.auth = {staff: token, approver: token}: PIN sessions from the server, sent with the event
+  // so the server can check who did it. The server never stores them.
   dispatch(type, payload, ctx) {
     const e = { id: uid(ctx.device), type, at: new Date().toISOString(), device: ctx.device, staff: ctx.staff, ...payload };
     C.check(this.config, this.state, e); // throws => nothing recorded
+    if (this.mode === 'server' && ctx.auth && (ctx.auth.staff || ctx.auth.approver)) e.auth = ctx.auth;
+    if (this.mode === 'server' && C.sessionNeeded(this.config, this.state, e)) {
+      const ok = C.sessionNeeded(this.config, this.state, e) === 'manager' ? (e.auth?.approver || e.auth?.staff) : (e.auth?.staff || e.auth?.approver);
+      if (!ok) throw new Error('This needs a PIN check by the server: connect to the network and sign in again');
+    }
     if (this.mode === 'local') {
       this.base = { seq: this.base.seq + 1, state: C.apply(this.config, this.base.state, e) };
       if (!LS.set('base', this.base) && !globalThis.TF_DEMO) throw new Error('Device storage is full: export and close the day');
@@ -88,7 +102,15 @@ export class Store {
       const r = await fetch('api/events', { method: 'POST', headers: this.headers(), body: JSON.stringify({ events: batch }) });
       if (!r.ok) throw new Error('Server answered ' + r.status);
       const res = await r.json();
-      for (const rej of res.rejected || []) this.lastError = rej.msg;
+      for (const rej of res.rejected || []) {
+        this.lastError = rej.msg;
+        // Refused before it reached the log (bad session, bad shape): it will never come back on the
+        // stream, so take it out of the outbox and keep it visible for staff.
+        const ev = this.outbox.find((x) => x.id === rej.id);
+        if (ev && !(res.logged || []).includes(rej.id)) this.noteRejected(ev, rej.msg);
+      }
+      const drop = new Set((res.rejected || []).filter((x) => !(res.logged || []).includes(x.id)).map((x) => x.id));
+      if (drop.size) { this.outbox = this.outbox.filter((x) => !drop.has(x.id)); LS.set('outbox', this.outbox); this.emitChange({}); }
       // Events are removed from the outbox when they come back over the live stream (onEvents).
       // If the stream is down, pull the state instead.
       if (!this.online) await this.pull();
@@ -134,7 +156,9 @@ export class Store {
     };
     if (!this.watchdog) {
       this.watchdog = setInterval(() => {
-        if (this.mode === 'server' && !this.online && (!this.es || this.es.readyState !== EventSource.OPEN)) this.connect();
+        // Not online: start a fresh stream. A stream can look open after the network came back while
+        // it is dead (seen on Chrome after Wi-Fi drops), so do not trust readyState alone.
+        if (this.mode === 'server' && !this.online) this.connect();
         if (this.outbox.length) this.flush();
       }, 8000);
     }
@@ -150,7 +174,7 @@ export class Store {
       st = C.apply(this.config, st, e); seq = e.seq;
       if (mine.has(e.id)) {
         const err = st.errors?.at(-1);
-        if (err && err.id === e.id) this.lastError = err.msg;
+        if (err && err.id === e.id) { this.lastError = err.msg; this.noteRejected(this.outbox.find((x) => x.id === e.id) || e, err.msg); }
       }
     }
     this.outbox = this.outbox.filter((e) => !events.some((x) => x.id === e.id));
@@ -158,6 +182,21 @@ export class Store {
     this.base = { seq, state: st }; LS.set('base', this.base);
     this.emitChange({ remote: events, sys });
   }
+
+  noteRejected(e, msg) {
+    if (this.rejected.some((x) => x.id === e.id)) return;
+    this.rejected.push({ id: e.id, type: e.type, at: e.at, staff: e.staff, orderId: e.orderId || null, amount: Number.isInteger(e.amount) ? e.amount : null, method: e.method || null, msg });
+    this.rejected = this.rejected.slice(-50); LS.set('rejected', this.rejected);
+  }
+  dismissRejected(id) { this.rejected = this.rejected.filter((x) => x.id !== id); LS.set('rejected', this.rejected); this.emitChange({}); }
+
+  // PIN check on the server. Returns {staff, token}, or {error}. Throws when the server cannot be reached.
+  async login(pin) {
+    const r = await fetch('api/login', { method: 'POST', headers: this.headers(), body: JSON.stringify({ pin }) });
+    const j = await r.json().catch(() => ({}));
+    return r.ok ? j : { error: j.error || 'Wrong PIN' };
+  }
+  logout(token) { if (this.mode === 'server' && token) fetch('api/logout', { method: 'POST', headers: this.headers(), body: JSON.stringify({ token }) }).catch(() => {}); }
 
   setMode(mode) { LS.set('mode', mode); location.reload(); }
   setKey(k) { this.key = k; LS.set('key', k); }
