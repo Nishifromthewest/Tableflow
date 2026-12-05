@@ -86,7 +86,8 @@ export function sessionNeeded(config, state, e) {
       return l && l.status !== 'pending' ? 'manager' : null;
     }
     case 'clock.in': case 'clock.out': case 'break.start': case 'break.end':
-    case 'drawer.open': case 'drawer.close': case 'order.cancel': return 'staff';
+    case 'drawer.open': case 'drawer.close': case 'order.cancel':
+    case 'payment.add': return 'staff'; // money is booked on the name of a person who signed in with their PIN
     default: return null;
   }
 }

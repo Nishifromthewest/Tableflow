@@ -200,3 +200,44 @@ test('bad tenants.json or a broken restaurant config stops the server from start
   fs.writeFileSync(cfgFile, JSON.stringify(cfg));
   assert.throws(() => createApp({ dataDir: dir3, log: quiet }), /beta: config has problems/);
 });
+
+test('payments need a PIN session of the person they are booked on (QA round 2)', async () => {
+  const { call } = await start({ dataDir: tmp(), singleKey: 'restaurant-key-4' });
+  const K = 'restaurant-key-4';
+  const post = (events) => call('/api/events', { key: K, method: 'POST', body: { events } });
+  const ana = (await call('/api/login', { key: K, method: 'POST', body: { pin: '1111' } })).body.token;
+  const line = C.buildLine(baseConfig, baseConfig.menu.items.find((i) => i.id === 'miso'), { lineId: 'PAYL1' });
+  await post([ev('order.open', { orderId: 'PAY', tableId: 2 }), ev('lines.add', { orderId: 'PAY', lines: [line] }), ev('order.send', { orderId: 'PAY' })]);
+  const st = (await call('/api/state', { key: K })).body.state;
+  const pm = C.preparePayment(baseConfig, st, { orderId: 'PAY', device: 'POS1', method: 'card', at: '2026-12-05T19:00:00.000Z', paymentId: 'PAYP', staff: 'marc' });
+  // Booked on Marc, but only Ana signed in on this tablet: refused.
+  let r = await post([ev('payment.add', { ...pm, staff: 'marc', auth: { staff: ana } })]);
+  assert.match(r.body.rejected[0].msg, /PIN/);
+  r = await post([ev('payment.add', { ...pm, staff: 'marc' })]);
+  assert.match(r.body.rejected[0].msg, /PIN/);
+  const pa = C.preparePayment(baseConfig, st, { orderId: 'PAY', device: 'POS1', method: 'card', at: '2026-12-05T19:00:00.000Z', paymentId: 'PAYA', staff: 'ana' });
+  r = await post([ev('payment.add', { ...pa, auth: { staff: ana } })]);
+  assert.deepEqual(r.body.rejected, []);
+  assert.equal((await call('/api/state', { key: K })).body.state.receipts[0].staff, 'ana');
+});
+
+test('backup: every Z copies the data folder elsewhere; manual backup needs a manager', async () => {
+  const data = tmp(); const bdir = tmp();
+  const { call } = await start({ dataDir: data, singleKey: 'restaurant-key-5', backupDir: bdir });
+  const K = 'restaurant-key-5';
+  const sam = (await call('/api/login', { key: K, method: 'POST', body: { pin: '9999' } })).body.token;
+  const ana = (await call('/api/login', { key: K, method: 'POST', body: { pin: '1111' } })).body.token;
+  await call('/api/events', { key: K, method: 'POST', body: { events: [ev('order.open', { orderId: 'BK', tableId: 1 }), ev('order.cancel', { orderId: 'BK', auth: { staff: ana } }), ev('day.close', { staff: 'sam', auth: { staff: sam } })] } });
+  const copies = fs.readdirSync(bdir).filter((f) => f.startsWith('backup-'));
+  assert.equal(copies.length, 1);
+  const inside = fs.readdirSync(path.join(bdir, copies[0], 'archive'));
+  assert.ok(inside.includes('z-00001.json') && inside.some((f) => f.startsWith('events-day-')));
+  assert.equal(fs.existsSync(path.join(bdir, copies[0], 'sessions.json')), false, 'login sessions are not copied');
+  assert.equal((await call('/api/backup', { key: K, method: 'POST', body: { token: ana } })).status, 403);
+  assert.equal((await call('/api/backup', { key: K, method: 'POST', body: { token: sam } })).status, 200);
+  const { backup } = await import('../server/backup.js');
+  assert.throws(() => backup(data, path.join(data, 'inside')), /outside/);
+  // keeps only the newest N
+  for (let i = 0; i < 4; i++) backup(data, bdir, { keep: 2, now: new Date(Date.UTC(2027, 0, 1, 0, i)) });
+  assert.equal(fs.readdirSync(bdir).filter((f) => f.startsWith('backup-')).length, 2);
+});

@@ -14,6 +14,7 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import * as C from '../app/core.js';
 import { Ticket, kitchenTicket, receiptTicket, send } from './escpos.js';
+import { backup } from './backup.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const TENANT_ID = /^[a-z0-9-]{1,40}$/;
@@ -21,7 +22,7 @@ export const hashKey = (key) => crypto.createHash('sha256').update(String(key)).
 const readJson = (f, dflt) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return dflt; } };
 
 // ---------- one restaurant ----------
-export function openTenant({ id, dir, configFile, log = console }) {
+export function openTenant({ id, dir, configFile, log = console, onDayClosed = null }) {
   fs.mkdirSync(path.join(dir, 'archive'), { recursive: true });
   const config = readJson(configFile, null);
   if (!config) throw new Error(`${id}: cannot read ${configFile}`);
@@ -58,6 +59,7 @@ export function openTenant({ id, dir, configFile, log = console }) {
     saveSessions();
     return { token, staff: { id: st.id, name: st.name, role: st.role }, expiresAt: new Date(now + SESSION_MS).toISOString() };
   };
+  t.isManagerSession = (token) => ['manager', 'admin'].includes(roleOf(sessionStaff(token)));
   t.logout = (token) => { if (sessions.delete(hashKey(token))) saveSessions(); };
   const sessionStaff = (token, now = Date.now()) => {
     if (typeof token !== 'string' || token.length > 100) return null;
@@ -137,6 +139,7 @@ export function openTenant({ id, dir, configFile, log = console }) {
     t.writeSnapshot(); t.sinceSnap = 0;
     fs.renameSync(LOG, path.join(dir, 'archive', `events-day-${n}.jsonl`));
     log.log(`${id}: day ${z.zNo} closed and archived`);
+    if (onDayClosed) onDayClosed(t);
   }
 
   // Accept events from a device. Every event is checked for shape first, then by the reducer
@@ -174,8 +177,13 @@ export function openTenant({ id, dir, configFile, log = console }) {
 }
 
 // ---------- all restaurants ----------
-export function loadTenants({ dataDir, appDir = path.join(ROOT, 'app'), singleKey = '', allowOpen = false, log = console }) {
+export function loadTenants({ dataDir, appDir = path.join(ROOT, 'app'), singleKey = '', allowOpen = false, log = console, backupDir = '' }) {
   fs.mkdirSync(dataDir, { recursive: true });
+  // After every Z: copy the whole data folder (all restaurants) to the backup place.
+  const onDayClosed = backupDir ? (t) => {
+    try { const r = backup(dataDir, backupDir); log.log(`${t.id}: backup ${r.files} files to ${r.dir}`); }
+    catch (err) { log.error(`${t.id}: BACKUP FAILED: ${err.message}`); t.broadcast([{ id: 'sys-' + Date.now(), type: 'sys.backupError', msg: err.message, at: new Date().toISOString() }]); }
+  } : null;
   const listFile = path.join(dataDir, 'tenants.json');
   const tenants = new Map(); // id -> tenant
   const keys = [];           // [{hash: Buffer, id}]
@@ -188,7 +196,7 @@ export function loadTenants({ dataDir, appDir = path.join(ROOT, 'app'), singleKe
       if (!/^[0-9a-f]{64}$/.test(x.keyHash || '')) throw new Error(`${x.id}: keyHash must be a sha256 hex string`);
       if (keys.some((k) => k.hex === x.keyHash)) throw new Error(`${x.id}: two tenants share one key`);
       const dir = path.join(dataDir, 'tenants', x.id);
-      const t = openTenant({ id: x.id, dir, configFile: path.join(dir, 'config.json'), log });
+      const t = openTenant({ id: x.id, dir, configFile: path.join(dir, 'config.json'), log, onDayClosed });
       t.name = x.name || x.id;
       tenants.set(x.id, t);
       keys.push({ hex: x.keyHash, hash: Buffer.from(x.keyHash, 'hex'), id: x.id });
@@ -198,7 +206,7 @@ export function loadTenants({ dataDir, appDir = path.join(ROOT, 'app'), singleKe
   if (!singleKey && !allowOpen) throw new Error('Set TF_KEY (a long random key for this restaurant\'s tablets), or TF_ALLOW_OPEN=1 for a test on your own computer only.');
   if (singleKey && singleKey.length < 12) throw new Error('TF_KEY is too short: use at least 12 characters.');
   const own = path.join(dataDir, 'config.json');
-  const t = openTenant({ id: 'default', dir: dataDir, configFile: fs.existsSync(own) ? own : path.join(appDir, 'data', 'config.json'), log });
+  const t = openTenant({ id: 'default', dir: dataDir, configFile: fs.existsSync(own) ? own : path.join(appDir, 'data', 'config.json'), log, onDayClosed });
   tenants.set('default', t);
   if (singleKey) keys.push({ hex: hashKey(singleKey), hash: Buffer.from(hashKey(singleKey), 'hex'), id: 'default' });
   return { mode: 'single', tenants, keys };
@@ -225,8 +233,8 @@ const readBody = (req, limit = 2e6) => new Promise((resolve, reject) => {
   req.on('error', reject);
 });
 
-export function createApp({ dataDir, appDir = path.join(ROOT, 'app'), singleKey = '', allowOpen = false, log = console, maxStreams = 50 } = {}) {
-  const reg = loadTenants({ dataDir, appDir, singleKey, allowOpen, log });
+export function createApp({ dataDir, appDir = path.join(ROOT, 'app'), singleKey = '', allowOpen = false, log = console, maxStreams = 50, backupDir = '' } = {}) {
+  const reg = loadTenants({ dataDir, appDir, singleKey, allowOpen, log, backupDir });
   const APP = path.resolve(appDir);
 
   const server = http.createServer(async (req, res) => {
@@ -275,6 +283,12 @@ export function createApp({ dataDir, appDir = path.join(ROOT, 'app'), singleKey 
           if (target !== 'receipt' && !t.config.stations?.[target]) return json(res, 400, { error: 'Unknown printer' });
           const configured = await t.print(target, new Ticket().center().big().text('TableFlow').big(false).text(`Test print: ${target}`).text(new Date().toLocaleString('nl-BE')).cut());
           return json(res, 200, { ok: true, configured });
+        }
+        if (url.pathname === '/api/backup' && req.method === 'POST') {
+          if (!backupDir) return json(res, 400, { error: 'No backup folder set (TF_BACKUP_DIR)' });
+          const { token } = await readBody(req, 1e4);
+          if (!t.isManagerSession(token)) return json(res, 403, { error: 'Needs a manager PIN' });
+          const r = backup(dataDir, backupDir); return json(res, 200, { ok: true, files: r.files });
         }
         if (url.pathname === '/api/archive') {
           const files = t.archiveFiles();

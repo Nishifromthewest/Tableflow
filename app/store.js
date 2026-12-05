@@ -156,7 +156,9 @@ export class Store {
     };
     if (!this.watchdog) {
       this.watchdog = setInterval(() => {
-        if (this.mode === 'server' && !this.online && (!this.es || this.es.readyState !== EventSource.OPEN)) this.connect();
+        // Not online: start a fresh stream. A stream can look open after the network came back while
+        // it is dead (seen on Chrome after Wi-Fi drops), so do not trust readyState alone.
+        if (this.mode === 'server' && !this.online) this.connect();
         if (this.outbox.length) this.flush();
       }, 8000);
     }

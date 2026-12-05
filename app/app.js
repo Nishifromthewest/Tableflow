@@ -96,16 +96,14 @@ async function tryPin(pin, onResult) {
 // Manager approval: then(manager, token).
 function requireManager(reason, then) {
   if (isManager()) return then(ui.user, ui.token);
-  pinModal(`Manager approval: ${reason}`, (st, token) => {
-    if (!['manager', 'admin'].includes(st.role)) { toast('Needs a manager PIN', 'err'); return; }
-    then(st, token);
-  });
+  pinModal(`Manager approval: ${reason}`, (st, token) => then(st, token), null,
+    (st) => (['manager', 'admin'].includes(st.role) ? null : 'Needs a manager PIN'));
 }
-function pinModal(title, onOk, staffId = null) {
+function pinModal(title, onOk, staffId = null, check = null) {
   openModal((m) => `<div class="modal-title">${esc(title)}</div><div class="modal-sub">Enter PIN</div>
     <div class="pin-dots">${Array.from({ length: Math.max(...pinLengths()) }, (_, i) => `<i class="${m.pin.length > i ? 'f' : ''}"></i>`).join('')}</div>
     <div class="pinpad" style="margin-top:16px">${[1, 2, 3, 4, 5, 6, 7, 8, 9, 'C', 0, '⌫'].map((k) => `<button data-act="mpin" data-k="${k}">${k}</button>`).join('')}</div>
-    <div class="row" style="margin-top:14px"><button class="btn grow" data-act="modal-close">Cancel</button></div>`, { pin: '', onPin: onOk, staffId });
+    <div class="row" style="margin-top:14px"><button class="btn grow" data-act="modal-close">Cancel</button></div>`, { pin: '', onPin: onOk, staffId, check });
 }
 function modalPinKey(k) {
   const m = modalState; if (!m || pinBusy) return;
@@ -113,8 +111,9 @@ function modalPinKey(k) {
   renderModal();
   tryPin(m.pin, (r) => {
     if (modalState !== m) return;
-    if (r.st && (!m.staffId || r.st.id === m.staffId)) { const fn = m.onPin; closeModal(); fn(r.st, r.token); render(); return; }
-    toast(r.error || 'Wrong person', 'err'); m.pin = ''; renderModal();
+    const why = !r.st ? r.error : m.staffId && r.st.id !== m.staffId ? 'Wrong person' : m.check ? m.check(r.st) : null;
+    if (!why) { const fn = m.onPin; closeModal(); fn(r.st, r.token); render(); return; }
+    toast(why, 'err'); m.pin = ''; renderModal();
   });
 }
 

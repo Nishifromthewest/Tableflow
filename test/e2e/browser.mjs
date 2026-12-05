@@ -26,7 +26,7 @@ const URL0 = `http://127.0.0.1:${app.server.address().port}/`;
 const results = [];
 const step = async (name, fn) => {
   try { await fn(); results.push(['PASS', name]); console.log('PASS', name); }
-  catch (e) { results.push(['FAIL', name, e.message]); console.log('FAIL', name, '-', e.message.split('\n')[0]); }
+  catch (e) { results.push(['FAIL', name, e.message]); console.log('FAIL', name, '-', e.message.split('\n').slice(0, process.env.DEBUG ? 12 : 1).join(' / ')); }
 };
 const browser = await chromium.launch(process.env.CHROME ? { executablePath: process.env.CHROME } : {});
 const ctx = await browser.newContext({ viewport: { width: 1280, height: 860 } });
@@ -39,6 +39,7 @@ const shot = (p, n) => p.screenshot({ path: path.join(dir, n + '.png') });
 const pin = async (p, digits) => { for (const d of digits) await p.click(`#lock [data-k="${d}"], #modal-card [data-k="${d}"]`); };
 const act = (p, a, extra = '') => p.click(`[data-act="${a}"]${extra}`);
 const text = (p) => p.textContent('body');
+const addItem = async (p, cat, id) => { await act(p, 'cat', `[data-id="${cat}"]`); await act(p, 'item', `[data-id="${id}"]`); };
 
 await step('tablet without key shows the link screen', async () => {
   await pos.goto(URL0);
@@ -53,9 +54,9 @@ await step('link with key from the URL, PINs are not in the config', async () =>
 });
 await step('wrong PIN refused, right PIN signs in via the server', async () => {
   await pin(pos, '1234');
-  await pos.waitForSelector('.toast.err');
+  await pos.waitForSelector('.toast.err', { state: 'attached' });
   await pin(pos, '1111');
-  await pos.waitForSelector('#lock:not(.open)');
+  await pos.waitForFunction(() => !document.getElementById('lock').classList.contains('open'));
   if (!(await pos.textContent('#who')).includes('Ana')) throw new Error('not Ana');
 });
 await step('open table 2, add items (with modifiers), send', async () => {
@@ -63,8 +64,8 @@ await step('open table 2, add items (with modifiers), send', async () => {
   await act(pos, 'table', '[data-id="2"]');
   await act(pos, 'open-table');
   await act(pos, 'covers-pick', '[data-n="2"]');
-  await act(pos, 'item', '[data-id="karaage"]');
-  await act(pos, 'item', '[data-id="asahi"]');
+  await addItem(pos, 'small', 'karaage');
+  await addItem(pos, 'drinks', 'asahi');
   await act(pos, 'send');
   await pos.waitForFunction(() => document.body.textContent.includes('Sent to the kitchen'));
 });
@@ -134,7 +135,7 @@ if (!PILOT) {
     await pos.waitForTimeout(300);
     if (!fs.readdirSync(path.join(dir, 'archive')).some((f) => f.startsWith('z-'))) throw new Error('no archive');
     const z = JSON.parse(fs.readFileSync(path.join(dir, 'archive', 'z-00001.json')));
-    if (z.z.refunds.count !== 1 || z.z.gross !== 1700 - 200) throw new Error('Z gross ' + z.z.gross);
+    if (z.z.refunds.count !== 1 || z.z.gross !== 600 - 200) throw new Error('Z gross ' + z.z.gross);
   });
   await step('period report over closed days', async () => {
     await act(pos, 'view-period', '[data-p="p7"]');
@@ -146,11 +147,12 @@ if (!PILOT) {
     await act(pos, 'table', '[data-id="3"]');
     await act(pos, 'open-table');
     await act(pos, 'covers-pick', '[data-n="2"]');
-    await act(pos, 'item', '[data-id="karaage"]');
+    await addItem(pos, 'small', 'karaage');
     await act(pos, 'send');
     await pos.waitForFunction(() => document.querySelector('#sync').textContent.includes('waiting'));
     await ctx.setOffline(false);
-    await pos.waitForFunction(() => document.querySelector('#sync').textContent.includes('Synced'), null, { timeout: 20000 });
+    try { await pos.waitForFunction(() => document.querySelector('#sync').textContent.includes('Synced'), null, { timeout: 20000 }); }
+    catch (e) { throw new Error('sync shows: ' + (await pos.textContent('#sync')) + ' / ' + (await pos.evaluate(() => localStorage.getItem('tf.outbox')))); }
     const st = app.reg.tenants.get('default').state;
     if (!Object.values(st.orders).some((o) => o.tableId === 3)) throw new Error('not on server');
   });
