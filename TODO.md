@@ -1,7 +1,7 @@
 # Tableflow OS: MVP To-Do List
 
 Legend: `[x]` done · `[ ]` to do · **P0** = blocks first pilot restaurant · **P1** = needed soon after · **P2** = later
-Last update: 5 Dec 2026 (v0.2.0, Satoshi)
+Last update: 5 Dec 2026 (v0.3.0, Satoshi, overnight sprint: see docs/platform-audit.md)
 
 ---
 
@@ -16,13 +16,14 @@ Last update: 5 Dec 2026 (v0.2.0, Satoshi)
 
 - [x] Pick final stack: PWA + Node sync server, no dependencies (`docs/adr-001-stack.md`)
 - [x] Repo layout: `app/`, `server/`, `test/`, `docs/`
-- [ ] Put the code in a private GitHub repo and add CI (`npm test` on every push)
+- [x] GitHub repo + CI (`npm test` on every push). Repo is public: make it private (Nish, GitHub settings).
 - [x] Data model v1: event log + reducer (locations, staff, tables, menu, modifiers, orders, lines, tickets, payments, receipts, shifts, drawers, Z-reports)
 - [ ] Move from JSON files to Postgres when going multi-restaurant in the cloud
-- [x] Auth: PIN login for staff, auto-lock, manager approval
+- [x] Auth: PIN login checked on the server (hash only, lockout), sessions for money/hours/manager events, auto-lock (v0.3, QA TF-01/TF-02)
 - [ ] Email/password for owners in the cloud back office
 - [x] Roles: server, manager, kitchen (admin = manager for now)
-- [ ] `location_id` on every event when the cloud version is built (now one server = one location)
+- [x] Several restaurants per server: one folder + key each, events stamped with `loc`, isolation tests (`docs/adr-002-tenancy.md`)
+- [ ] Per-device tokens (a key per tablet, revocable)
 - [x] Environments: local (one command). Staging and production come with the cloud version.
 
 ## Phase 2: Core MVP Features (P0)
@@ -45,7 +46,7 @@ Last update: 5 Dec 2026 (v0.2.0, Satoshi)
 - [x] Split bills (by item, by seat, equal split, partial payments)
 - [ ] Card terminal integration: shortlist Viva.com, Mollie, Stripe Terminal, Worldline (Bancontact is a must)
 - [x] Receipts: printed (ESC/POS), on screen, browser print. Digital (email/QR) still to do.
-- [ ] Refunds after payment (new event, never edit a receipt)
+- [x] Refunds after payment: negative receipt in the chain, manager + reason (v0.3)
 
 ### Kitchen Display System
 - [x] Realtime ticket feed (Server-Sent Events)
@@ -59,7 +60,18 @@ Last update: 5 Dec 2026 (v0.2.0, Satoshi)
 - [x] Daily revenue, covers, average per cover and per order
 - [x] Best-selling dishes
 - [x] Sales per hour
-- [ ] Multi-day trends and a weekly heatmap (needs the Z archive to be read back)
+- [x] Period reports (7 / 30 / all days) with CSV (v0.3)
+- [ ] Weekly heatmap, full product trends
+
+## v0.3 hardening (QA review, 5 Dec 2026)
+
+- [x] TF-01 server-side authorisation, TF-02 PINs off the tablets, TF-03 receipt validation (QA PR 1), TF-04 prices from the menu, TF-05 rejected payments kept + renumbering, TF-06 pilot mode, TF-07 backup, TF-08 small fixes
+- [x] Payments need a PIN session of the person they are booked on (QA round 2)
+- [x] Input validation for every event and for the config; server refuses a broken config
+- [x] EU-14 allergens on items and kitchen tickets (chef sign-off still needed for NANI)
+- [x] Browser end-to-end script `test/e2e/browser.mjs` (full + pilot)
+- [ ] Offline sign-in stores PIN hashes on the tablet: consider per-device secrets or a longer PIN
+- [ ] Config versioning so a mid-day menu change cannot break a crash replay
 
 ## Phase 3: Restaurant-Critical Features (P0)
 
@@ -70,7 +82,7 @@ Last update: 5 Dec 2026 (v0.2.0, Satoshi)
 - [x] Shift management: clock in/out, breaks, cash drawer balancing, hours in the report
 - [ ] Performance budget check on a cheap Android tablet (target: every common action in 2 taps or fewer, under 100 ms)
 - [ ] Move client storage to IndexedDB (localStorage is about 5 MB)
-- [ ] Nightly off-site backup of `data/` (archive + events)
+- [x] Backup after every Z to `TF_BACKUP_DIR` + `server/backup.js` for cron (v0.3). Still to do on site: point it at a disk/share off the server.
 
 ## Phase 4: Belgium Compliance (P0, blocks go-live as the fiscal till)
 
@@ -82,7 +94,8 @@ Last update: 5 Dec 2026 (v0.2.0, Satoshi)
 - [ ] FDM client in the server (local GraphQL, token/TLS)
 - [ ] Map events: N sale, P orders/cost centres + transfers, F drawer, S clocking (INSZ), R X/Z, C copy, T training
 - [ ] Sales need the FDM signature: change offline mode to "LAN required, internet not required"
-- [ ] Refunds (N with fdmRefs), cash rounding to 5 cents, negative lines with a reason
+- [x] Cash rounding to 5 cents (optional, `cashRounding: 5`; VAT on the real amount). Confirm with Acufin.
+- [ ] Refunds as GKS N-events with fdmRefs (TableFlow refunds exist; FDM mapping still to do)
 - [ ] New receipt layout: VAT RECEIPT + FDM control data + QR, digital ticket
 - [ ] Staff INSZ stored encrypted, never printed (GDPR)
 - [ ] Document the database tables and security for the application
@@ -99,6 +112,8 @@ Last update: 5 Dec 2026 (v0.2.0, Satoshi)
 
 ## Phase 5: Pilot (P0)
 
+- [x] Kitchen-screen pilot mode (`pilotMode: "kds-only"`): no payments, cash, hours or Z in TableFlow (QA TF-06)
+- [x] NANI pilot config built from the Ops menu import + HR staff ids (`NANI_Project_Upload/06_Operations_TableFlow_import/nani-pilot-config.json`, PINs still to set on site)
 - [ ] Pilot 1 = NANI (Gentplaats 3). Until certification: kitchen screen, floor and staff clock only, and the Vanhoffelen till stays the fiscal till. After certification: TableFlow + FDM 2.0 becomes NANI's till.
 - [ ] Decide with Webdev Zelda: online orders from naniantwerp.be flow into TableFlow as takeaway tickets (one kitchen screen, not two)
 - [ ] Hardware for the pilot (see the business plan): mini PC as server, 1 kitchen tablet, 1 kitchen printer
