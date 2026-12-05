@@ -7,7 +7,7 @@
 //
 // Money is always integer cents. Menu prices INCLUDE VAT (Belgian consumer prices).
 
-export const VERSION = '0.3.1';
+export const VERSION = '0.4.0';
 
 // ---------- money ----------
 export const eur = (cents) => {
@@ -173,6 +173,9 @@ export function validateConfig(c) {
     iids.add(it.id);
     if (!isCents(it.price)) p.push(`item ${it.id}: price must be whole cents`);
     if (!classes.has(it.vat)) p.push(`item ${it.id}: unknown VAT class ${it.vat}`);
+    if (it.course != null && !(Number.isInteger(it.course) && (!c.courses || String(it.course) in c.courses))) p.push(`item ${it.id}: unknown course ${it.course}`);
+    if (it.hidden != null && typeof it.hidden !== 'boolean') p.push(`item ${it.id}: hidden must be true or false`);
+    if (it.allergens != null && !Array.isArray(it.allergens)) p.push(`item ${it.id}: allergens must be a list`);
     if (it.station && !stations.has(it.station)) p.push(`item ${it.id}: unknown station ${it.station}`);
     if (cats.size && !cats.has(it.cat)) p.push(`item ${it.id}: unknown category ${it.cat}`);
     for (const g of it.groups || []) if (!groups[g]) p.push(`item ${it.id}: unknown group ${g}`);
@@ -488,6 +491,7 @@ H['lines.add'] = (s, e, c) => {
     // The line is rebuilt from the menu: price, name, VAT class and station never come from the tablet.
     const item = (c.menu?.items || []).find((i) => i.id === l.itemId);
     if (!item) throw new Error('Unknown menu item');
+    if (item.hidden) throw new Error(`${item.name} is not on the menu right now`);
     if (s.soldOut[item.id]) throw new Error(`${item.name} is sold out`);
     if (l.course != null && !(Number.isInteger(l.course) && (c.courses ? String(l.course) in c.courses : l.course >= 0 && l.course <= 9))) throw new Error('Unknown course');
     if (l.seat != null && !(Number.isInteger(l.seat) && l.seat >= 0 && l.seat <= 99)) throw new Error('Bad seat');
@@ -806,6 +810,40 @@ export function check(config, state, event) {
 }
 
 export const reduce = (config, events, state = initialState(config)) => events.reduce((s, e) => apply(config, s, e), state);
+
+// ---------- menu editor ----------
+// A manager edits the menu on a tablet. Each change is applied to a copy of the config and the
+// result must pass validateConfig, or nothing changes. Prices of lines already ordered never change.
+const ITEM_FIELDS = ['name', 'nameNl', 'price', 'cat', 'vat', 'station', 'course', 'allergens', 'allergensChecked', 'hidden', 'desc'];
+export function applyMenuChange(config, ch) {
+  const c = clone(config);
+  const items = c.menu.items;
+  if (!ch || typeof ch !== 'object') throw new Error('Bad menu change');
+  if (ch.op === 'item.update') {
+    const it = items.find((i) => i.id === ch.id);
+    if (!it) throw new Error('Unknown menu item');
+    for (const [k, v] of Object.entries(ch.fields || {})) {
+      if (!ITEM_FIELDS.includes(k)) throw new Error(`Field ${k} cannot be changed here`);
+      if (v === null) delete it[k]; else it[k] = v;
+    }
+    if (typeof it.name !== 'string' || !it.name.trim() || it.name.length > 80) throw new Error('Name is needed (at most 80 characters)');
+  } else if (ch.op === 'item.add') {
+    const it = ch.item || {};
+    if (typeof it.id !== 'string' || !/^[a-z0-9-]{1,60}$/.test(it.id)) throw new Error('Bad item id');
+    if (items.some((i) => i.id === it.id)) throw new Error('This id is already on the menu');
+    if (typeof it.name !== 'string' || !it.name.trim() || it.name.length > 80) throw new Error('Name is needed (at most 80 characters)');
+    const clean = Object.fromEntries(Object.entries(it).filter(([k]) => k === 'id' || ITEM_FIELDS.includes(k)));
+    items.push({ course: 1, ...clean });
+  } else throw new Error('Unknown menu change');
+  const problems = validateConfig(c);
+  if (problems.length) throw new Error(problems[0]);
+  return c;
+}
+export const slugId = (name, taken = []) => {
+  const base = String(name).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 50) || 'item';
+  let id = base; for (let i = 2; taken.includes(id); i++) id = `${base}-${i}`;
+  return id;
+};
 
 // After the restaurant's config changed (new tables, a new menu): bring the saved state in line.
 // New tables are added. Removed tables stay while an order is still open on them, so nothing is lost.

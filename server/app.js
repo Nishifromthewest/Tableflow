@@ -24,7 +24,7 @@ const readJson = (f, dflt) => { try { return JSON.parse(fs.readFileSync(f, 'utf8
 // ---------- one restaurant ----------
 export function openTenant({ id, dir, configFile, log = console, onDayClosed = null }) {
   fs.mkdirSync(path.join(dir, 'archive'), { recursive: true });
-  const config = readJson(configFile, null);
+  let config = readJson(configFile, null); // replaced by switchConfig (menu editor); closures read it live
   if (!config) throw new Error(`${id}: cannot read ${configFile}`);
   const problems = C.validateConfig(config);
   if (problems.length) throw new Error(`${id}: config has problems:\n- ${problems.join('\n- ')}`);
@@ -222,6 +222,22 @@ export function openTenant({ id, dir, configFile, log = console, onDayClosed = n
     return { seq: t.seq, rejected, logged: rejected.filter((x) => logged.includes(x.id)).map((x) => x.id) };
   };
 
+  // Menu editor: a manager's changes become the new config at once. The log so far is folded into a
+  // snapshot under the old config first, so replays stay exact. Every change is kept in menu-changes.jsonl.
+  const OWN_CONFIG = path.join(dir, 'config.json');
+  t.updateMenu = (changes, by) => {
+    if (!Array.isArray(changes) || !changes.length || changes.length > 200) throw new Error('Send 1 to 200 changes');
+    const next = changes.reduce((cfg, ch) => C.applyMenuChange(cfg, ch), config);
+    t.writeSnapshot(); t.sinceSnap = 0;
+    const tmpc = OWN_CONFIG + '.tmp'; fs.writeFileSync(tmpc, JSON.stringify(next, null, 2)); fs.renameSync(tmpc, OWN_CONFIG);
+    fs.writeFileSync(APPLIED + '.tmp', JSON.stringify(next)); fs.renameSync(APPLIED + '.tmp', APPLIED);
+    fs.appendFileSync(path.join(dir, 'menu-changes.jsonl'), JSON.stringify({ at: new Date().toISOString(), by, changes }) + '\n');
+    config = next; t.config = next; t.publicConfig = C.publicConfig(next);
+    t.state = C.adoptConfig(next, t.state);
+    t.broadcast([{ id: 'sys-' + Date.now(), type: 'sys.config', configVersion: t.publicConfig.configVersion, at: new Date().toISOString() }]);
+    return t.publicConfig.configVersion;
+  };
+
   t.archiveFiles = () => fs.readdirSync(path.join(dir, 'archive')).filter((f) => /^z-\d{5}\.json$/.test(f)).sort();
   t.readArchive = (f) => readJson(path.join(dir, 'archive', f), null);
   return t;
@@ -311,6 +327,12 @@ export function createApp({ dataDir, appDir = path.join(ROOT, 'app'), singleKey 
           if (!t.isManagerSession(token)) return json(res, 403, { error: 'Needs a manager PIN' });
           const r = t.enrollDevice(device, t.sessionStaff(token));
           return r.error ? json(res, 400, r) : json(res, 200, r);
+        }
+        if (url.pathname === '/api/menu' && req.method === 'POST') {
+          const { changes, token } = await readBody(req, 5e5);
+          if (!t.isManagerSession(token)) return json(res, 403, { error: 'Needs a manager PIN' });
+          try { return json(res, 200, { ok: true, configVersion: t.updateMenu(changes, t.sessionStaff(token)) }); }
+          catch (err) { return json(res, 400, { error: err.message }); }
         }
         if (url.pathname === '/api/devices/list' && req.method === 'POST') {
           const { token } = await readBody(req, 1e4);

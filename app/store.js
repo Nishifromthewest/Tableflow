@@ -57,6 +57,27 @@ export class Store {
     this.emitChange({});
   }
 
+  // The menu or settings changed on the server: take over the new config.
+  async reloadConfig() {
+    try {
+      const r = await fetch('api/config', { headers: this.headers(), cache: 'no-store' });
+      if (r.ok) { this.config = await r.json(); LS.set('config', this.config); this.configChanged = true; this.emitChange({}); }
+    } catch { /* next hello retries */ }
+  }
+
+  // Menu editor. With a server the server checks and stores it; on a single tablet it is kept here.
+  async saveMenu(changes, managerToken) {
+    if (this.mode !== 'server') {
+      this.config = changes.reduce((cfg, ch) => C.applyMenuChange(cfg, ch), this.config);
+      LS.set('config', this.config); this.emitChange({});
+      return;
+    }
+    const r = await fetch('api/menu', { method: 'POST', headers: this.headers(), body: JSON.stringify({ changes, token: managerToken }) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || 'Menu not saved');
+    await this.reloadConfig(); this.configChanged = false;
+  }
+
   // A manager links this tablet: the server gives it its own key, bound to its device name.
   async linkDevice(device, managerToken) {
     const r = await fetch('api/devices/enroll', { method: 'POST', headers: this.headers(), body: JSON.stringify({ device, token: managerToken }) });
@@ -196,7 +217,7 @@ export class Store {
     let st = this.base.state; let seq = this.base.seq; const mine = new Set(this.outbox.map((e) => e.id));
     const sys = [];
     for (const e of events) {
-      if (e.type.startsWith('sys.')) { sys.push(e); continue; }
+      if (e.type.startsWith('sys.')) { sys.push(e); if (e.type === 'sys.config' && e.configVersion !== this.config?.configVersion) this.reloadConfig(); continue; }
       if (e.seq <= seq) continue;
       if (e.seq !== seq + 1) { this.pull().catch(() => {}); return; } // missed something: resync
       st = C.apply(this.config, st, e); seq = e.seq;
