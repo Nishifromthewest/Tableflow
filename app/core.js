@@ -781,6 +781,8 @@ H['order.close'] = (s, e) => {
 H['service.end'] = (s, e) => {
   const open = Object.values(s.orders).filter((o) => o.status === 'open');
   if (open.length) throw new Error(`${open.length} open order(s): close them first`);
+  // The website still needs to hear how each online order ended (closed at the till or cancelled).
+  s.onlineEnded = Object.fromEntries(Object.values(s.orders).filter((o) => o.online).map((o) => [o.id, o.status === 'cancelled' ? 'cancelled' : 'done']));
   s.orders = {}; s.tickets = {}; s.voids = [];
   for (const t of Object.values(s.tables)) { t.orderId = null; t.reserved = false; }
   s.lastServiceEnd = e.at;
@@ -843,6 +845,7 @@ H['day.close'] = (s, e, c) => {
   z.zNo = s.day.no; z.closedAt = e.at; z.closedBy = e.staff;
   s.zReports.push(z);
   s.day = { no: s.day.no + 1, openedAt: null };
+  s.onlineEnded = Object.fromEntries(Object.values(s.orders).filter((o) => o.online).map((o) => [o.id, o.status === 'cancelled' ? 'cancelled' : 'done']));
   s.orders = {}; s.tickets = {}; s.receipts = []; s.voids = []; s.refunds = []; s.rejectedPayments = []; s.clockLog = []; s.drawerLog = [];
   for (const t of Object.values(s.tables)) { t.orderId = null; t.reserved = false; }
 };

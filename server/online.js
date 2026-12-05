@@ -86,10 +86,14 @@ export function startOnlinePull(t, cfg, { fetch = globalThis.fetch, log = consol
       const s = C.onlineStatus(t.state, o.id);
       if (s && st.sent[o.id] !== s) { await postStatus(o.online.externalId, s); st.sent[o.id] = s; save(); }
     }
-    // Cleared at the end of service: anything not finished yet was closed, so tell the website.
+    // Cleared at the end of service before we saw how it ended: use what the reducer kept. "done" only
+    // when the order was really closed at the till (the website then mails the guest a thank-you);
+    // without a record, nothing is posted.
+    const ended = t.state.onlineEnded || {};
     for (const [id, s] of Object.entries(st.sent)) {
       if (live.has(id)) continue;
-      if (!FINAL.has(s)) await postStatus(id.slice(id.indexOf(':') + 1), 'done');
+      const how = ended[id];
+      if (how && !FINAL.has(s)) await postStatus(id.slice(id.indexOf(':') + 1), how);
       delete st.sent[id]; save();
     }
   }

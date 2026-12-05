@@ -6,7 +6,7 @@ An offline-first restaurant POS, kitchen display and day-report system for table
 ```
 TF_KEY=<long random key> node server/server.js     # then open http://<server-ip>:8080/?key=<key> once on every tablet
 TF_ALLOW_OPEN=1 node server/server.js              # test on your own computer only (no key)
-npm test                                           # 49 tests: core rules + the server over real HTTP
+npm test                                           # 50 tests: core rules + the server over real HTTP
 NODE_PATH=$(npm root -g) node test/e2e/browser.mjs [pilot]   # browser run (needs Playwright + Chromium)
 ```
 Demo PINs: Ana 1111, Marc 2222, Sam (manager) 9999, Kitchen 0000. Change them before any real use:

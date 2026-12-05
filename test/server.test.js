@@ -480,3 +480,31 @@ test('website pull refuses plain http to another host and short keys', async () 
   fs.writeFileSync(path.join(d, 'online.json'), JSON.stringify({ feedUrl: 'https://site.test/a', statusUrl: 'https://site.test/b', key: 'short' }));
   assert.throws(() => readPullConfig(d), /key/);
 });
+
+test('website pull: "done" only for an order really closed at the till, also when the end of service came first', async () => {
+  const dir = tmp();
+  const K = 'restaurant-key-9';
+  const cfg = JSON.parse(JSON.stringify(baseConfig)); cfg.pilotMode = 'kds-only';
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify(cfg));
+  fs.writeFileSync(path.join(dir, 'online.json'), JSON.stringify({ feedUrl: 'https://site.test/o', statusUrl: 'https://site.test/s', key: 'pull-key-0123456789' }));
+  let feed = [webOrder({ externalId: 'C1' })]; const posted = [];
+  const fakeFetch = async (u, opts = {}) => {
+    if (String(u).includes('/o')) { const r = { orders: feed, cursor: 'x' }; feed = []; return new Response(JSON.stringify(r)); }
+    posted.push(JSON.parse(opts.body)); return new Response('{"ok":true}');
+  };
+  const { app, call } = await start({ dataDir: dir, singleKey: K, onlinePull: false, fetch: fakeFetch });
+  const t = app.reg.tenants.get('default');
+  await t.onlinePull.tick();
+  let st = (await call('/api/state', { key: K })).body.state;
+  const k = Object.values(st.tickets)[0].id;
+  await call('/api/events', { key: K, method: 'POST', body: { events: [ev('ticket.bump', { ticketId: k, staff: 'kitchen' })] } });
+  await t.onlinePull.tick();
+  assert.deepEqual(posted, [{ externalId: 'C1', status: 'accepted' }]);
+  // closed at the till and the service ended before the next round
+  const sam = (await call('/api/login', { key: K, method: 'POST', body: { pin: '9999' } })).body.token;
+  await call('/api/events', { key: K, method: 'POST', body: { events: [ev('order.close', { orderId: 'web:C1' }), ev('service.end', { staff: 'sam', auth: { staff: sam } })] } });
+  st = (await call('/api/state', { key: K })).body.state;
+  assert.equal(Object.keys(st.orders).length, 0);
+  await t.onlinePull.tick();
+  assert.deepEqual(posted.slice(1), [{ externalId: 'C1', status: 'done' }]);
+});

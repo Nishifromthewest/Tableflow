@@ -112,7 +112,7 @@ Rules for changes:
   - `npm test`: 38 tests (core + server over HTTP).
   - `NODE_PATH=$(npm root -g) node test/e2e/browser.mjs [pilot]`: browser run, 15/15 and 10/10.
 - v0.4: menu editor (manager, server-side, live push, crash-safe), hidden dishes. `npm test` 40, browser 16/16.
-- v0.5: online orders (`online.order` event, integration keys, website pull connector `server/online.js`, status back, menu import). `npm test` 49, browser 17/17 and 11/11. Spec: `docs/online-orders.md`. The event is only made by the server from an integration; tablets cannot send it.
+- v0.5: online orders (`online.order` event, integration keys, website pull connector `server/online.js`, status back, menu import). `npm test` 50, browser 18/18 and 11/11. Spec: `docs/online-orders.md`. The event is only made by the server from an integration; tablets cannot send it.
 - v0.3.1: per-tablet keys, crash replay with the applied config, end-of-service archive and backup in the pilot, systemd unit, pilot runbook.
 - Every new event type also needs a line in `C.sessionNeeded` if it touches money, hours or manager rights, and a test in `test/core.test.js` or `test/server.test.js`.
 - The receipt says "GEEN GELDIG BTW-KASTICKET" while `fiscalMode` is `training`. Never change that to `certified` without real GKS certification.

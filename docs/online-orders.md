@@ -66,8 +66,10 @@ TableFlow posts `POST statusUrl {externalId, status}` when the status changes:
 |---|---|
 | a ticket is started | `accepted` |
 | every ticket ready | `ready` |
-| order paid/closed (or cleared at end of service) | `done` (the website then sends its review thank-you mail) |
+| order paid or closed at the till ("Paid on main till" in the pilot) | `done` (the website then sends its thank-you and review mail, so only for a guest who really picked up) |
 | order cancelled | `cancelled` |
+
+End of service only clears orders that are already closed or cancelled. If one was cleared before TableFlow posted its status, it posts what the order really ended as; it never posts `done` for an order it did not see closed.
 
 ## Menu from the website
 
