@@ -1,0 +1,104 @@
+{
+  "location": {
+    "id": "demo",
+    "name": "Demo Izakaya",
+    "address": "Voorbeeldstraat 1, 2000 Antwerpen",
+    "vatNo": "BE0000.000.000",
+    "currency": "EUR"
+  },
+  "fiscalMode": "training",
+  "autoLockMinutes": 5,
+  "kdsWarnMinutes": 12,
+  "kdsLateMinutes": 20,
+  "fiscalNote": "Training mode. Not a valid VAT till receipt. Not a certified cash register system (GKS).",
+  "vat": {
+    "_note": "VERIFY with your accountant before go-live. Rates as researched Dec 2026: dine-in food 12%, alcohol 21%. Soft drinks in horeca and takeaway food changed or were announced to change in 2026; sources conflict.",
+    "dinein": { "food": 12, "soft": 12, "alcohol": 21 },
+    "takeaway": { "food": 6, "soft": 6, "alcohol": 21 }
+  },
+  "stations": {
+    "kitchen": "Kitchen",
+    "sushi": "Sushi bar",
+    "bar": "Bar",
+    "dessert": "Dessert"
+  },
+  "courses": { "0": "Drinks", "1": "Starters", "2": "Mains", "3": "Dessert" },
+  "staff": [
+    { "id": "ana", "name": "Ana", "role": "server", "pin": "1111" },
+    { "id": "marc", "name": "Marc", "role": "server", "pin": "2222" },
+    { "id": "sam", "name": "Sam", "role": "manager", "pin": "9999" },
+    { "id": "kitchen", "name": "Kitchen", "role": "kitchen", "pin": "0000" }
+  ],
+  "zones": { "a": "Indoor", "b": "Terrace", "c": "Counter" },
+  "tables": [
+    { "id": 1, "zone": "a", "seats": 2 }, { "id": 2, "zone": "a", "seats": 4 },
+    { "id": 3, "zone": "a", "seats": 4 }, { "id": 4, "zone": "a", "seats": 6 },
+    { "id": 5, "zone": "a", "seats": 2 }, { "id": 6, "zone": "a", "seats": 4 },
+    { "id": 7, "zone": "a", "seats": 2 }, { "id": 8, "zone": "a", "seats": 8 },
+    { "id": 9, "zone": "b", "seats": 2 }, { "id": 10, "zone": "b", "seats": 2 },
+    { "id": 11, "zone": "b", "seats": 4 }, { "id": 12, "zone": "b", "seats": 4 },
+    { "id": 21, "zone": "c", "seats": 1 }, { "id": 22, "zone": "c", "seats": 1 },
+    { "id": 23, "zone": "c", "seats": 1 }, { "id": 24, "zone": "c", "seats": 1 }
+  ],
+  "menu": {
+    "categories": [
+      { "id": "small", "name": "Small plates" },
+      { "id": "sushi", "name": "Sushi" },
+      { "id": "grill", "name": "Grill" },
+      { "id": "mains", "name": "Mains" },
+      { "id": "dessert", "name": "Dessert" },
+      { "id": "soft", "name": "Soft drinks" },
+      { "id": "drinks", "name": "Beer, sake, wine" }
+    ],
+    "items": [
+      { "id": "edamame", "cat": "small", "name": "Edamame", "price": 550, "vat": "food", "station": "kitchen", "course": 1, "groups": ["salt"] },
+      { "id": "gyoza", "cat": "small", "name": "Gyoza (5)", "price": 950, "vat": "food", "station": "kitchen", "course": 1, "groups": ["gyozafill"] },
+      { "id": "karaage", "cat": "small", "name": "Chicken karaage", "price": 1100, "vat": "food", "station": "kitchen", "course": 1 },
+      { "id": "miso", "cat": "small", "name": "Miso soup", "price": 500, "vat": "food", "station": "kitchen", "course": 1 },
+      { "id": "salmon-nigiri", "cat": "sushi", "name": "Salmon nigiri (2)", "price": 700, "vat": "food", "station": "sushi", "course": 1 },
+      { "id": "tuna-nigiri", "cat": "sushi", "name": "Tuna nigiri (2)", "price": 850, "vat": "food", "station": "sushi", "course": 1 },
+      { "id": "maki", "cat": "sushi", "name": "Maki (8)", "price": 1050, "vat": "food", "station": "sushi", "course": 1, "groups": ["makifill"] },
+      { "id": "sashimi", "cat": "sushi", "name": "Sashimi moriawase", "price": 2600, "vat": "food", "station": "sushi", "course": 2 },
+      { "id": "yakitori", "cat": "grill", "name": "Yakitori negima (2)", "price": 800, "vat": "food", "station": "kitchen", "course": 1, "groups": ["tare"] },
+      { "id": "wagyu", "cat": "grill", "name": "Wagyu skewer", "price": 1800, "vat": "food", "station": "kitchen", "course": 2, "groups": ["doneness"] },
+      { "id": "ramen", "cat": "mains", "name": "Tonkotsu ramen", "price": 1800, "vat": "food", "station": "kitchen", "course": 2, "groups": ["noodle", "ramenextra"] },
+      { "id": "katsu", "cat": "mains", "name": "Katsu curry", "price": 1900, "vat": "food", "station": "kitchen", "course": 2 },
+      { "id": "mochi", "cat": "dessert", "name": "Mochi ice (3)", "price": 750, "vat": "food", "station": "dessert", "course": 3, "groups": ["mochiflavour"] },
+      { "id": "matcha-tiramisu", "cat": "dessert", "name": "Matcha tiramisu", "price": 850, "vat": "food", "station": "dessert", "course": 3 },
+      { "id": "water", "cat": "soft", "name": "Water 50cl", "price": 450, "vat": "soft", "station": "bar", "course": 0, "groups": ["water"] },
+      { "id": "cola", "cat": "soft", "name": "Cola", "price": 400, "vat": "soft", "station": "bar", "course": 0 },
+      { "id": "greentea", "cat": "soft", "name": "Green tea pot", "price": 500, "vat": "soft", "station": "bar", "course": 0 },
+      { "id": "asahi", "cat": "drinks", "name": "Asahi 33cl", "price": 600, "vat": "alcohol", "station": "bar", "course": 0 },
+      { "id": "sake", "cat": "drinks", "name": "House sake", "price": 900, "vat": "alcohol", "station": "bar", "course": 0, "groups": ["saketemp"] },
+      { "id": "wine-glass", "cat": "drinks", "name": "Wine glass", "price": 750, "vat": "alcohol", "station": "bar", "course": 0, "groups": ["winecolour"] }
+    ],
+    "modifierGroups": {
+      "salt": { "name": "Seasoning", "min": 1, "max": 1, "options": [
+        { "id": "sea", "name": "Sea salt", "price": 0 }, { "id": "spicy", "name": "Spicy garlic", "price": 100 } ] },
+      "gyozafill": { "name": "Filling", "min": 1, "max": 1, "options": [
+        { "id": "pork", "name": "Pork", "price": 0 }, { "id": "veg", "name": "Vegetable", "price": 0 }, { "id": "ebi", "name": "Shrimp", "price": 150 } ] },
+      "makifill": { "name": "Filling", "min": 1, "max": 1, "options": [
+        { "id": "sake", "name": "Salmon", "price": 0 }, { "id": "kappa", "name": "Cucumber", "price": -100 }, { "id": "spicytuna", "name": "Spicy tuna", "price": 150 } ] },
+      "tare": { "name": "Seasoning", "min": 1, "max": 1, "options": [
+        { "id": "tare", "name": "Tare", "price": 0 }, { "id": "shio", "name": "Shio", "price": 0 } ] },
+      "doneness": { "name": "Cooking", "min": 1, "max": 1, "options": [
+        { "id": "r", "name": "Rare", "price": 0 }, { "id": "mr", "name": "Medium rare", "price": 0 }, { "id": "m", "name": "Medium", "price": 0 } ] },
+      "noodle": { "name": "Noodles", "min": 1, "max": 1, "options": [
+        { "id": "hard", "name": "Firm", "price": 0 }, { "id": "normal", "name": "Normal", "price": 0 }, { "id": "soft", "name": "Soft", "price": 0 } ] },
+      "ramenextra": { "name": "Extras", "min": 0, "max": 3, "options": [
+        { "id": "egg", "name": "Extra egg", "price": 200 },
+        { "id": "chashu", "name": "Extra chashu", "price": 400, "groups": ["chashustyle"] },
+        { "id": "nori", "name": "Extra nori", "price": 100 } ] },
+      "chashustyle": { "name": "Chashu", "min": 1, "max": 1, "options": [
+        { "id": "torched", "name": "Torched", "price": 0 }, { "id": "plain", "name": "Not torched", "price": 0 } ] },
+      "mochiflavour": { "name": "Flavours", "min": 1, "max": 3, "options": [
+        { "id": "matcha", "name": "Matcha", "price": 0 }, { "id": "yuzu", "name": "Yuzu", "price": 0 }, { "id": "sesame", "name": "Black sesame", "price": 0 } ] },
+      "water": { "name": "Type", "min": 1, "max": 1, "options": [
+        { "id": "still", "name": "Still", "price": 0 }, { "id": "sparkling", "name": "Sparkling", "price": 0 } ] },
+      "saketemp": { "name": "Temperature", "min": 1, "max": 1, "options": [
+        { "id": "cold", "name": "Cold", "price": 0 }, { "id": "warm", "name": "Warm", "price": 0 } ] },
+      "winecolour": { "name": "Wine", "min": 1, "max": 1, "options": [
+        { "id": "white", "name": "White", "price": 0 }, { "id": "red", "name": "Red", "price": 0 }, { "id": "rose", "name": "Rosé", "price": 0 } ] }
+    }
+  }
+}
