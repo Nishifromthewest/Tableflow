@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#0f0f0f">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>TableFlow OS</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=DM+Sans:opsz,wght@9..40,400;9..40,500;9..40,600&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="logo">tableflow <em>OS</em></div>
+  <nav class="nav-tabs" id="nav"></nav>
+  <div class="topbar-right">
+    <span class="sync" id="sync"></span>
+    <span class="clock" id="clock"></span>
+    <button class="avatar" id="who" data-act="lock" title="Lock"></button>
+  </div>
+</header>
+<main class="main" id="main"></main>
+<div class="modal-overlay" id="modal"><div class="modal-card" id="modal-card"></div></div>
+<div class="lock" id="lock"></div>
+<div class="toasts" id="toasts"></div>
+<div id="print-area"></div>
+<script type="module" src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,130 @@
+# Tableflow OS: MVP To-Do List
+
+Legend: `[x]` done · `[ ]` to do · **P0** = blocks first pilot restaurant · **P1** = needed soon after · **P2** = later
+Last update: 5 Dec 2026 (v0.2.0, Satoshi)
+
+---
+
+## Phase 0: Done
+
+- [x] Product vision and target market defined (full-service restaurants first, cafés second)
+- [x] Clickable UI prototype (`prototype/index.html`): floor plan, order taking, KDS, analytics, payment modal
+- [x] Dark, tablet-first visual direction chosen
+- [x] Prototype debugged (14 issues). Fixes carried into v0.2.
+
+## Phase 1: Foundations (P0)
+
+- [x] Pick final stack: PWA + Node sync server, no dependencies (`docs/adr-001-stack.md`)
+- [x] Repo layout: `app/`, `server/`, `test/`, `docs/`
+- [ ] Put the code in a private GitHub repo and add CI (`npm test` on every push)
+- [x] Data model v1: event log + reducer (locations, staff, tables, menu, modifiers, orders, lines, tickets, payments, receipts, shifts, drawers, Z-reports)
+- [ ] Move from JSON files to Postgres when going multi-restaurant in the cloud
+- [x] Auth: PIN login for staff, auto-lock, manager approval
+- [ ] Email/password for owners in the cloud back office
+- [x] Roles: server, manager, kitchen (admin = manager for now)
+- [ ] `location_id` on every event when the cloud version is built (now one server = one location)
+- [x] Environments: local (one command). Staging and production come with the cloud version.
+
+## Phase 2: Core MVP Features (P0)
+
+### Orders
+- [x] Create, edit and void orders (dine-in, takeout). Void needs a reason and a manager PIN.
+- [ ] Menu management screen (now: edit `data/config.json` on the server)
+- [x] Modifier system: nested modifiers, forced selections, price modifiers
+- [x] Course timing (drinks and starters go at once, later courses are held until "fire")
+- [x] Seat-based ordering
+
+### Tables
+- [ ] Floor plan editor (drag and drop). Now: tables and zones live in the config.
+- [x] Table states: available, occupied, ready, reserved
+- [x] Table timers and party size, move order to another table
+
+### Payments
+- [x] Cash (with change), card, QR (recorded; terminal confirms)
+- [x] Tips
+- [x] Split bills (by item, by seat, equal split, partial payments)
+- [ ] Card terminal integration: shortlist Viva.com, Mollie, Stripe Terminal, Worldline (Bancontact is a must)
+- [x] Receipts: printed (ESC/POS), on screen, browser print. Digital (email/QR) still to do.
+- [ ] Refunds after payment (new event, never edit a receipt)
+
+### Kitchen Display System
+- [x] Realtime ticket feed (Server-Sent Events)
+- [x] Ticket states: New → Preparing → Ready → Served, plus recall
+- [x] Station routing (kitchen, sushi, bar, dessert)
+- [x] Prep timers and colour priority (warn 12 min, late 20 min, configurable)
+- [x] Delay alerts (red ticket) and a beep on new tickets
+- [x] Sold-out ("86") from the kitchen
+
+### Basic analytics
+- [x] Daily revenue, covers, average per cover and per order
+- [x] Best-selling dishes
+- [x] Sales per hour
+- [ ] Multi-day trends and a weekly heatmap (needs the Z archive to be read back)
+
+## Phase 3: Restaurant-Critical Features (P0)
+
+- [x] **Offline mode:** local outbox and sync on reconnect (browser-tested)
+- [x] Conflict rules: server order wins, events are idempotent by id, rejected events are reported back to the device
+- [x] Multi-printer routing (per station, plus a receipt printer)
+- [ ] Printer setup that owners can fix themselves: test print exists. Auto-discovery and clearer error messages are still to do.
+- [x] Shift management: clock in/out, breaks, cash drawer balancing, hours in the report
+- [ ] Performance budget check on a cheap Android tablet (target: every common action in 2 taps or fewer, under 100 ms)
+- [ ] Move client storage to IndexedDB (localStorage is about 5 MB)
+- [ ] Nightly off-site backup of `data/` (archive + events)
+
+## Phase 4: Belgium Compliance (P0, blocks go-live as the fiscal till)
+
+- [x] Research GKS 2.0 timeline (`docs/belgium-compliance.md`)
+- [x] Choose route: **own GKS 2.0 certification** (Nish, 5 Dec 2026). Plan and gap list: `docs/gks2-certification-plan.md`
+- [ ] Email the GKS secretariat (draft ready, Nish sends): procedure, fee, lead time, test FDM, acceptance environment
+- [ ] Get the POS certification ZIP + use cases (blocked from the cloud workspace, so fetch it on a device) and turn them into tests
+- [ ] Buy a test FDM (e.g. Taiger Checkbox) and get access to the acceptance cloud
+- [ ] FDM client in the server (local GraphQL, token/TLS)
+- [ ] Map events: N sale, P orders/cost centres + transfers, F drawer, S clocking (INSZ), R X/Z, C copy, T training
+- [ ] Sales need the FDM signature: change offline mode to "LAN required, internet not required"
+- [ ] Refunds (N with fdmRefs), cash rounding to 5 cents, negative lines with a reason
+- [ ] New receipt layout: VAT RECEIPT + FDM control data + QR, digital ticket
+- [ ] Staff INSZ stored encrypted, never printed (GDPR)
+- [ ] Document the database tables and security for the application
+- [ ] Decide the producer company (NIS BV or a new BV) with Acufin
+- [ ] Apply for certification at Werkgroep GKS
+- [x] VAT per item class and order type, configurable
+- [ ] Confirm 2026 rates with Acufin (soft drinks in horeca, takeaway meals)
+- [x] Daily Z-report (management version) with archive
+- [x] Sequential, tamper-evident receipt numbering (per device, SHA-256 chain, verified in the report)
+- [x] Data retention and export (CSV, JSON, daily archive)
+- [ ] Legal review with a Belgian accountant before the first live restaurant
+
+> v0.2 prints "GEEN GELDIG BTW-KASTICKET" on every receipt while `fiscalMode` is `training`.
+
+## Phase 5: Pilot (P0)
+
+- [ ] Pilot 1 = NANI (Gentplaats 3). Until certification: kitchen screen, floor and staff clock only, and the Vanhoffelen till stays the fiscal till. After certification: TableFlow + FDM 2.0 becomes NANI's till.
+- [ ] Decide with Webdev Zelda: online orders from naniantwerp.be flow into TableFlow as takeaway tickets (one kitchen screen, not two)
+- [ ] Hardware for the pilot (see the business plan): mini PC as server, 1 kitchen tablet, 1 kitchen printer
+- [ ] Load NANI's real menu, stations and tables into the config
+- [ ] Staff training (15 min) and a one-page "what to do if" card
+- [ ] Collect feedback after each service for the first 2 weeks
+- [ ] Fix the top 10 friction points before a second restaurant
+
+## Phase 6: After the MVP (P1 / P2)
+
+- [ ] Cloud back office: menu editor, reports across days, several locations (P1)
+- [ ] Inventory: ingredient tracking, recipe costing, stock alerts (P1)
+- [ ] QR ordering and pay-at-table (P1)
+- [ ] Online ordering: pickup, delivery (P1)
+- [ ] Reservations and waitlist, or integration with Zenchef (P1)
+- [ ] Loyalty program (P2)
+- [ ] Supplier management and purchase orders (P2)
+- [ ] Labour cost and sales-per-employee analytics (P2)
+- [ ] Café mode: fast checkout, kiosk (P2)
+- [ ] AI features: demand forecasting, smart batching (P2)
+
+---
+
+## Open questions
+
+- Hardware: iPad, Android, or both? (The PWA runs on both. Test on a cheap Android first.)
+- Payment provider first? (Bancontact support is a must in Belgium.)
+- Pricing: per location per month (see the business plan).
+- GKS: certification cost and lead time (ask FOD Financiën).
