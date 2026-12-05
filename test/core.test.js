@@ -326,3 +326,85 @@ test('payment.add rejects receipts that do not match the payment', () => {
   s = C.check(config, s, ev('payment.add', pm));
   assert.equal(s.orders[o].status, 'closed');
 });
+
+test('TF-05: two tablets pay the same bill offline; the next payment is renumbered, not lost', () => {
+  const o1 = 'TW1'; const o2 = 'TW2';
+  let s = run([ev('order.open', { orderId: o1, tableId: 11 }), ev('lines.add', { orderId: o1, lines: [line('miso')] }), ev('order.send', { orderId: o1 }),
+    ev('order.open', { orderId: o2, tableId: 12 }), ev('lines.add', { orderId: o2, lines: [line('karaage')] }), ev('order.send', { orderId: o2 })]);
+  // POS1 is offline: it pays O1 and then O2 on its own copy of the state.
+  const off = { device: 'POS1', staff: 'ana', at: '2026-12-05T20:00:00.000Z' };
+  const p1 = C.preparePayment(config, s, { ...off, orderId: o1, method: 'card', paymentId: 'TWP1' });
+  const sOff = C.check(config, s, ev('payment.add', p1));
+  const p2 = C.preparePayment(config, sOff, { ...off, orderId: o2, method: 'card', paymentId: 'TWP2' });
+  assert.equal(p2.receipt.no, 'POS1-000002');
+  // Meanwhile POS2 paid O1 on the server.
+  s = C.check(config, s, ev('payment.add', { ...C.preparePayment(config, s, { device: 'POS2', staff: 'marc', at: off.at, orderId: o1, method: 'cash', paymentId: 'TWX' }), device: 'POS2', staff: 'marc' }));
+  // POS1 comes back: its O1 payment is rejected and kept, its O2 payment is accepted as POS1-000001.
+  s = C.apply(config, s, ev('payment.add', p1));
+  assert.equal(s.rejectedPayments.length, 1);
+  assert.equal(s.rejectedPayments[0].amount, p1.amount);
+  s = C.apply(config, s, ev('payment.add', p2));
+  assert.equal(s.orders[o2].status, 'closed');
+  const r = s.receipts.find((x) => x.orderId === o2);
+  assert.equal(r.no, 'POS1-000001'); assert.equal(r.renumberedFrom, 'POS1-000002');
+  assert.deepEqual(C.verifyChain(s.receipts), []);
+  const rep = C.buildReport(config, s);
+  assert.equal(rep.rejectedPayments.length, 1);
+  assert.deepEqual(rep.renumbered, [{ no: 'POS1-000001', printedAs: 'POS1-000002' }]);
+  assert.equal(rep.receiptRanges.length, 2);
+  // A manager notes how it was sorted out.
+  assert.throws(() => run([ev('rejected.resolve', { rejectedId: s.rejectedPayments[0].id, note: 'Refunded on card' })], s), /manager/);
+  s = run([ev('rejected.resolve', { rejectedId: s.rejectedPayments[0].id, note: 'Refunded on card', approvedBy: 'sam' })], s);
+  assert.equal(s.rejectedPayments[0].resolved.by, 'sam');
+});
+
+test('TF-04: order lines are rebuilt from the menu', () => {
+  let s = run([ev('order.open', { orderId: 'PR', tableId: 21 })]);
+  const l = line('karaage');
+  for (const bad of [{ ...l, unit: 1 }, { ...l, name: 'Free sake' }, { ...l, vatClass: 'food', itemId: 'asahi', name: 'Asahi' }, { ...l, itemId: 'ghost' }, { ...l, course: 7 }, { ...l, station: 'bar' }]) {
+    assert.throws(() => run([ev('lines.add', { orderId: 'PR', lines: [{ ...bad, lineId: 'B' + (++n) }] })], s));
+  }
+  s = run([ev('lines.add', { orderId: 'PR', lines: [{ ...l, extra: 'junk', status: 'void' }] })], s);
+  assert.equal(s.orders.PR.lines[0].extra, undefined);
+  assert.equal(s.orders.PR.lines[0].status, 'pending');
+  // course can be changed by staff (e.g. a starter served as a main)
+  s = run([ev('lines.add', { orderId: 'PR', lines: [line('karaage', { course: 2 })] })], s);
+  assert.equal(s.orders.PR.lines[1].course, 2);
+});
+
+test('TF-06: kitchen-screen pilot refuses money and hours, closes bills as paid on the main till', () => {
+  const cfg = { ...config, pilotMode: 'kds-only' };
+  assert.deepEqual(C.validateConfig(cfg), []);
+  const go = (evs, st = C.initialState(cfg)) => evs.reduce((x, e) => C.check(cfg, x, e), st);
+  let s = go([ev('order.open', { orderId: 'K', tableId: 22 }), ev('lines.add', { orderId: 'K', lines: [line('miso')] }), ev('order.send', { orderId: 'K' })]);
+  assert.throws(() => C.preparePayment(cfg, s, { orderId: 'K', device: 'POS1', method: 'card', at: 'x', paymentId: 'KP', staff: 'ana' }) && C.check(cfg, s, ev('payment.add', C.preparePayment(cfg, s, { orderId: 'K', device: 'POS1', method: 'card', at: 'x', paymentId: 'KP', staff: 'ana' }))), /main till/);
+  for (const t of ['drawer.open', 'clock.in', 'day.close']) assert.throws(() => go([ev(t, { float: 0, staff: 'sam' })], s), /main till/);
+  assert.throws(() => go([ev('service.end', { staff: 'sam' })], s), /open order/);
+  s = go([ev('order.close', { orderId: 'K' })], s);
+  assert.equal(s.orders.K.status, 'closed'); assert.equal(s.orders.K.settledElsewhere, true);
+  assert.equal(C.tableStatus(s, 22), 'available');
+  assert.throws(() => go([ev('service.end', { staff: 'ana' })], s), /manager/);
+  s = go([ev('service.end', { staff: 'sam' })], s);
+  assert.deepEqual(s.orders, {}); assert.deepEqual(s.tickets, {});
+  assert.equal(s.receipts.length, 0);
+  // and outside the pilot these two events do not exist
+  assert.throws(() => run([ev('service.end', { staff: 'sam' })]), /Only in the kitchen-screen pilot/);
+});
+
+test('sessions needed, public config hides PINs', () => {
+  let s = run([ev('order.open', { orderId: 'SN', tableId: 23 }), ev('lines.add', { orderId: 'SN', lines: [line('miso')] })]);
+  const lid = s.orders.SN.lines[0].lineId;
+  assert.equal(C.sessionNeeded(config, s, ev('line.void', { orderId: 'SN', lineId: lid })), null);
+  s = run([ev('order.send', { orderId: 'SN' })], s);
+  assert.equal(C.sessionNeeded(config, s, ev('line.void', { orderId: 'SN', lineId: lid })), 'manager');
+  assert.equal(C.sessionNeeded(config, s, ev('clock.in')), 'staff');
+  assert.equal(C.sessionNeeded(config, s, ev('day.close')), 'manager');
+  assert.equal(C.sessionNeeded(config, s, ev('ticket.bump')), null);
+  const pub = C.publicConfig(config);
+  assert.equal(JSON.stringify(pub).includes('"pin"'), false);
+  assert.equal(pub.staff.length, config.staff.length);
+  // config with hashed PINs validates
+  const hashed = JSON.parse(JSON.stringify(config));
+  for (const st of hashed.staff) { st.pinHash = C.pinHash(hashed, st.pin); delete st.pin; }
+  assert.deepEqual(C.validateConfig(hashed), []);
+});
