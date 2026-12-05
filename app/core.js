@@ -555,12 +555,16 @@ H['payment.add'] = (s, e, c) => {
   if (o.payments.some((p) => p.paymentId === e.paymentId)) return;
   const r = e.receipt;
   if (!r || typeof r !== 'object' || r.device !== e.device) throw new Error('Receipt does not belong to this device');
-  if (!Number.isInteger(e.amount) || e.amount <= 0 || !isCents(e.tip || 0)) throw new Error('Bad amount');
   if (!['cash', 'card', 'qr'].includes(e.method)) throw new Error('Unknown payment method');
-  if (r.amount !== e.amount || r.orderId !== o.id || (r.rounding || 0) !== (e.rounding || 0)) throw new Error('Receipt does not match the payment');
-  if (Math.abs(e.rounding || 0) > 4 || (e.rounding && e.method !== 'cash')) throw new Error('Bad rounding');
   const ch = s.chain[r.device] || { seq: 0, hash: '0'.repeat(64) };
   if (r.seq !== ch.seq + 1 || r.prevHash !== ch.hash) throw new Error(`Receipt chain mismatch on ${r.device}`);
+  // The receipt is built on the device: check it matches the payment before it counts in the Z-report.
+  if (!Number.isInteger(e.amount) || e.amount <= 0) throw new Error('Payment amount must be a positive number of cents');
+  if (!Number.isInteger(e.tip || 0) || (e.tip || 0) < 0) throw new Error('Tip must be zero or more');
+  if (r.amount !== e.amount || r.orderId !== o.id || (r.tip || 0) !== (e.tip || 0) || r.method !== e.method || (r.rounding || 0) !== (e.rounding || 0)) throw new Error('Receipt does not match the payment');
+  if (Math.abs(e.rounding || 0) > 4 || (e.rounding && e.method !== 'cash')) throw new Error('Bad rounding');
+  if (!Array.isArray(r.byRate) || r.byRate.reduce((a, b) => a + b.gross, 0) !== r.amount) throw new Error('Receipt VAT lines do not add up');
+  if (sha256(r.prevHash + '|' + JSON.stringify({ ...r, hash: undefined, prevHash: undefined })) !== r.hash) throw new Error('Receipt hash is wrong');
   const t = orderTotals(c, o);
   if (e.amount > t.due) throw new Error('Payment is more than what is due');
   if (o.lines.some((l) => l.status === 'pending')) throw new Error('Send or remove unsent items first');
