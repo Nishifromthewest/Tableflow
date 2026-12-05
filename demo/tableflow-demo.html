@@ -212,6 +212,10 @@ table.t td.n,table.t th.n{text-align:right;font-family:var(--mono)}
 .alerts .warn .grow{flex:1;min-width:200px}
 .al{font-size:11px;color:var(--text3);margin-top:2px;line-height:1.3}
 .pilot{background:rgba(232,184,109,.12);border:1px solid rgba(232,184,109,.35);color:var(--accent);border-radius:var(--r);padding:10px 12px;font-size:13px}
+/* online orders (v0.5) */
+.tk-online{padding:6px 12px;border-bottom:1px dashed var(--border);font-size:13px;color:var(--text2)}
+.tk-online .pp,.tnum .pp{font-family:var(--mono);font-size:11px;letter-spacing:.04em;color:var(--bg);background:var(--accent);border-radius:4px;padding:1px 5px;margin-right:4px}
+.tk-online .nt{color:var(--orange);margin-top:2px}
 
 </style>
 </head>
@@ -276,6 +280,10 @@ globalThis.TF_SEED = ({ store, C, uid, ctx }) => {
   const t8 = order(8, 6, [L('edamame', { qty: 2, sel: [{ g: 'salt', o: 'spicy' }] }), L('yakitori', { qty: 3, sel: [{ g: 'tare', o: 'tare' }] }), L('sashimi'), L('sake', { qty: 3, sel: [{ g: 'saketemp', o: 'warm' }] })], 11, 'ana');
   tickets(t8).filter((t) => t.station === 'kitchen').forEach((t) => d('ticket.bump', { ticketId: t.id, at: T(8) }));
   order(null, 0, [L('maki', { qty: 2, sel: [{ g: 'makifill', o: 'sake' }] }), L('cola')], 5, 'marc', { orderType: 'takeaway', name: 'Lotte' });
+  // two website orders (v0.5): they come in by themselves and go straight to the kitchen screen
+  d('online.order', { source: 'web', externalId: 'ORD-261206-7KQ2D', orderId: 'web:ORD-261206-7KQ2D', fulfil: 'takeaway', name: 'Lena', readyAt: T(-20), note: 'Spicy: medium', lines: [{ itemId: 'karaage', qty: 2 }, { itemId: 'salmon-nigiri', qty: 1 }], extTotal: 2900, at: T(9) }, 'online');
+  Object.values(store.state.tickets).filter((t) => t.orderId === 'web:ORD-261206-7KQ2D' && t.station === 'kitchen').forEach((t) => d('ticket.bump', { ticketId: t.id, at: T(6) }));
+  d('online.order', { source: 'web', externalId: 'ORD-261206-3MX8B', orderId: 'web:ORD-261206-3MX8B', fulfil: 'takeaway', name: 'Ward', readyAt: T(-35), note: '', lines: [{ itemId: 'ramen', qty: 1 }, { itemId: 'gyoza', qty: 1 }], at: T(2) }, 'online');
   d('table.reserve', { tableId: 11, reserved: true }, 'sam');
   d('item.soldout', { itemId: 'matcha-tiramisu', soldOut: true }, 'sam');
 };
@@ -293,7 +301,7 @@ const C = (() => {
 //
 // Money is always integer cents. Menu prices INCLUDE VAT (Belgian consumer prices).
 
-const VERSION = '0.3.1';
+const VERSION = '0.5.0';
 
 // ---------- money ----------
 const eur = (cents) => {
@@ -384,6 +392,8 @@ const managerOnEvent = (config, e) => isMgr(staffById(config, e.staff)) || isMgr
 
 // Runs before every handler, on every device and on the server, so a tablet cannot skip it.
 function authorize(s, e, c) {
+  if (e.type === 'online.order') { if (e.staff !== ONLINE_STAFF) throw new Error('Online orders come from an integration only'); return; }
+  if (e.staff === ONLINE_STAFF) throw new Error('The online integration can only send orders');
   if (!c.staff?.length) return; // no staff list configured: nothing to check against
   const by = staffById(c, e.staff);
   if (!by) throw new Error('Unknown staff member');
@@ -428,6 +438,7 @@ function validateConfig(c) {
   const ids = new Set(); const pins = new Set();
   for (const st of c.staff || []) {
     if (!st.id || ids.has(st.id)) p.push(`staff ${st.id}: missing or duplicate id`);
+    if (st.id === 'online') p.push('staff online: this id is reserved for online orders');
     ids.add(st.id);
     if (!ROLES.includes(st.role)) p.push(`staff ${st.id}: unknown role ${st.role}`);
     if (st.pinHash != null) {
@@ -542,8 +553,8 @@ function modsLabel(menu, sel = []) {
 }
 
 // Build an order line from a menu item + selection (used by the POS before emitting an event).
-function buildLine(config, item, { lineId, qty = 1, sel = [], seat = 0, course, note = '' }) {
-  const errs = validateMods(config.menu, item.groups || [], sel);
+function buildLine(config, item, { lineId, qty = 1, sel = [], seat = 0, course, note = '' }, { noForcedChoices = false } = {}) {
+  const errs = noForcedChoices && !sel.length ? [] : validateMods(config.menu, item.groups || [], sel);
   if (errs.length) throw new Error(errs.join('; '));
   const line = {
     lineId, itemId: item.id, name: item.name, qty,
@@ -596,6 +607,7 @@ function initialState(config) {
     tables: Object.fromEntries((config.tables || []).map((t) => [t.id, { reserved: false, orderId: null }])),
     tickets: {},         // ticketId -> ticket
     soldOut: {},         // itemId -> true
+    onlineSeen: [],      // online order ids already taken in (last 2000), so a resend is not cooked twice
     receipts: [],        // receipts of the current business day
     chain: {},           // device -> {seq, hash}  (receipt numbering + hash chain, never reset)
     clock: {},           // staffId -> {in, breakStart, breakMs}
@@ -851,6 +863,74 @@ H['order.send'] = (s, e) => {
   }
 };
 
+// ---------- online orders (website, delivery platforms) ----------
+// An order placed online comes in as ONE event: it opens a takeaway order, rebuilds every line from
+// this restaurant's menu (the website's prices are kept only to compare), and sends it to the kitchen
+// at once. Only the server makes this event, from an integration key (see server/app.js); tablets
+// cannot. No phone, e-mail or address is stored: the website keeps those.
+const ONLINE_STAFF = 'online';
+const ONLINE_SOURCES = ['web', 'app', 'platform'];
+const EXT_ID_RE = /^[A-Za-z0-9._:-]{1,60}$/;
+const onlineOrderId = (source, externalId) => `${source}:${externalId}`;
+H['online.order'] = (s, e, c) => {
+  if (e.staff !== ONLINE_STAFF) throw new Error('Online orders come from an integration only');
+  if (!ONLINE_SOURCES.includes(e.source)) throw new Error('Unknown order source');
+  if (typeof e.externalId !== 'string' || !EXT_ID_RE.test(e.externalId)) throw new Error('Bad external order id');
+  if (e.orderId !== onlineOrderId(e.source, e.externalId)) throw new Error('Bad order id');
+  s.onlineSeen ||= [];
+  if (s.orders[e.orderId] || s.onlineSeen.includes(e.orderId)) return; // the same order sent twice: keep the first one
+  if (e.fulfil !== 'takeaway' && e.fulfil !== 'delivery') throw new Error('Order type must be takeaway or delivery');
+  if (!Array.isArray(e.lines) || !e.lines.length || e.lines.length > 100) throw new Error('Bad lines');
+  const name = typeof e.name === 'string' ? e.name.trim().slice(0, 40) : '';
+  const note = typeof e.note === 'string' ? e.note.slice(0, 500) : '';
+  if (e.readyAt != null && !Number.isFinite(Date.parse(e.readyAt))) throw new Error('Bad ready time');
+  const o = {
+    id: e.orderId, tableId: null, type: 'takeaway', name: name || 'Online', covers: 0, server: ONLINE_STAFF, openedAt: e.at,
+    lines: [], payments: [], status: 'open',
+    online: { source: e.source, externalId: e.externalId, fulfil: e.fulfil, readyAt: e.readyAt || null, note, extTotal: isCents(e.extTotal) ? e.extTotal : null, warnings: [] },
+  };
+  e.lines.forEach((l, i) => {
+    if (!l || typeof l !== 'object') throw new Error('Bad line');
+    if (!Number.isInteger(l.qty) || l.qty <= 0 || l.qty > 50) throw new Error('Bad quantity');
+    const item = (c.menu?.items || []).find((x) => x.id === l.itemId);
+    if (!item) throw new Error(`Unknown menu item: ${String(l.itemId).slice(0, 60)}`);
+    // The guest already ordered and the website did not know: the kitchen sees it, nothing is refused.
+    if (item.hidden) o.online.warnings.push(`${item.name} is hidden on the menu`);
+    if (s.soldOut[item.id]) o.online.warnings.push(`${item.name} is sold out`);
+    // The website does not ask TableFlow's choices (noodles, doneness...): the kitchen sees what is missing.
+    const missing = validateMods(c.menu, item.groups || [], []);
+    if (missing.length) o.online.warnings.push(`${item.name}: ${missing.join('; ')} (not asked online)`);
+    const ref = buildLine(c, item, { lineId: `${e.orderId}.${i + 1}`, qty: l.qty, sel: [], seat: 0, course: 1, note: typeof l.note === 'string' ? l.note.slice(0, 200) : '' }, { noForcedChoices: true });
+    vatRate(c, 'takeaway', ref.vatClass);
+    o.lines.push({ ...ref, status: 'pending', paidQty: 0, addedAt: e.at, by: ONLINE_STAFF });
+  });
+  const total = o.lines.reduce((a, l) => a + l.unit * l.qty, 0);
+  // Money, not the kitchen's business: kept on the order for the till, not printed on the ticket.
+  if (o.online.extTotal != null && o.online.extTotal !== total) o.online.priceDiff = { website: o.online.extTotal, menu: total };
+  s.orders[o.id] = o;
+  s.onlineSeen = [...s.onlineSeen.slice(-1999), o.id]; // kept after end of service, so a late resend is not cooked twice
+  if (!s.day.openedAt) s.day.openedAt = e.at;
+  H['order.send'](s, { id: e.id, orderId: o.id, at: e.at, fire: 9 });
+  for (const t of Object.values(s.tickets)) {
+    if (t.orderId !== o.id) continue;
+    t.online = { source: e.source, fulfil: e.fulfil, readyAt: o.online.readyAt, note, warnings: o.online.warnings };
+    t.label = `${e.source === 'web' ? 'Web' : 'Online'} · ${o.name}`;
+  }
+};
+
+// What the website should show the guest: accepted once the kitchen starts, ready when every ticket
+// is ready, done when the order is closed, cancelled when it was cancelled. null = still new.
+function onlineStatus(state, orderId) {
+  const o = state.orders[orderId];
+  if (!o) return null;
+  if (o.status === 'cancelled') return 'cancelled';
+  if (o.status !== 'open') return 'done';
+  const ks = Object.values(state.tickets).filter((k) => k.orderId === orderId);
+  if (ks.length && ks.every((k) => k.status === 'ready' || k.status === 'served')) return 'ready';
+  if (ks.some((k) => k.status !== 'new')) return 'accepted';
+  return null;
+}
+
 H['order.fire'] = (s, e) => {
   const o = openOrder(s, e.orderId);
   o.firedCourse = Math.max(o.firedCourse || 0, e.course);
@@ -998,6 +1078,8 @@ H['order.close'] = (s, e) => {
 H['service.end'] = (s, e) => {
   const open = Object.values(s.orders).filter((o) => o.status === 'open');
   if (open.length) throw new Error(`${open.length} open order(s): close them first`);
+  // The website still needs to hear how each online order ended (closed at the till or cancelled).
+  s.onlineEnded = Object.fromEntries(Object.values(s.orders).filter((o) => o.online).map((o) => [o.id, o.status === 'cancelled' ? 'cancelled' : 'done']));
   s.orders = {}; s.tickets = {}; s.voids = [];
   for (const t of Object.values(s.tables)) { t.orderId = null; t.reserved = false; }
   s.lastServiceEnd = e.at;
@@ -1060,6 +1142,7 @@ H['day.close'] = (s, e, c) => {
   z.zNo = s.day.no; z.closedAt = e.at; z.closedBy = e.staff;
   s.zReports.push(z);
   s.day = { no: s.day.no + 1, openedAt: null };
+  s.onlineEnded = Object.fromEntries(Object.values(s.orders).filter((o) => o.online).map((o) => [o.id, o.status === 'cancelled' ? 'cancelled' : 'done']));
   s.orders = {}; s.tickets = {}; s.receipts = []; s.voids = []; s.refunds = []; s.rejectedPayments = []; s.clockLog = []; s.drawerLog = [];
   for (const t of Object.values(s.tables)) { t.orderId = null; t.reserved = false; }
 };
@@ -1120,10 +1203,56 @@ function applyMenuChange(config, ch) {
     if (typeof it.name !== 'string' || !it.name.trim() || it.name.length > 80) throw new Error('Name is needed (at most 80 characters)');
     const clean = Object.fromEntries(Object.entries(it).filter(([k]) => k === 'id' || ITEM_FIELDS.includes(k)));
     items.push({ course: 1, ...clean });
+  } else if (ch.op === 'cat.add') {
+    const cat = ch.cat || {};
+    if (typeof cat.id !== 'string' || !/^[a-z0-9-]{1,40}$/.test(cat.id)) throw new Error('Bad category id');
+    if (c.menu.categories.some((x) => x.id === cat.id)) throw new Error('This category already exists');
+    if (typeof cat.name !== 'string' || !cat.name.trim() || cat.name.length > 60) throw new Error('Category name is needed');
+    c.menu.categories.push({ id: cat.id, name: cat.name.trim() });
   } else throw new Error('Unknown menu change');
   const problems = validateConfig(c);
   if (problems.length) throw new Error(problems[0]);
   return c;
+}
+// Import a menu from another system (for example the restaurant's website), as a list of changes a
+// manager can review before saving. `exported` = {categories: [{id, name}], items: [{id, cat, name,
+// nameNl, price (cents), vat, station, course, allergens, allergensChecked, desc}]}. Only the fields
+// TableFlow knows are taken; modifiers and kitchen settings already in TableFlow are kept.
+// Items in TableFlow but not in the import are hidden only with {hideMissing: true}.
+const IMPORT_FIELDS = ['name', 'nameNl', 'price', 'cat', 'vat', 'station', 'course', 'allergens', 'allergensChecked', 'desc'];
+const sameVal = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+function menuImportChanges(config, exported, { hideMissing = false } = {}) {
+  if (!exported || !Array.isArray(exported.items)) throw new Error('The import has no items');
+  if (exported.items.length > 2000) throw new Error('Too many items');
+  const changes = []; const skipped = [];
+  const cats = new Set(config.menu.categories.map((x) => x.id));
+  for (const cat of Array.isArray(exported.categories) ? exported.categories : []) {
+    if (!cat || cats.has(cat.id)) continue;
+    const name = typeof cat.name === 'string' ? cat.name : cat.name?.en || cat.name?.nl || cat.id;
+    changes.push({ op: 'cat.add', cat: { id: cat.id, name } }); cats.add(cat.id);
+  }
+  const seen = new Set();
+  for (const raw of exported.items) {
+    if (!raw || typeof raw.id !== 'string' || !/^[a-z0-9-]{1,60}$/.test(raw.id) || seen.has(raw.id)) { skipped.push({ id: raw?.id ?? null, why: 'bad or duplicate id' }); continue; }
+    seen.add(raw.id);
+    const inc = Object.fromEntries(IMPORT_FIELDS.filter((k) => raw[k] !== undefined).map((k) => [k, raw[k]]));
+    if (!Number.isInteger(inc.price) || inc.price < 0) { skipped.push({ id: raw.id, why: 'price must be in cents' }); continue; }
+    const cur = config.menu.items.find((i) => i.id === raw.id);
+    if (!cur) { changes.push({ op: 'item.add', item: { id: raw.id, ...inc } }); continue; }
+    const fields = {};
+    for (const [k, v] of Object.entries(inc)) if (!sameVal(cur[k], v)) fields[k] = v;
+    if (cur.hidden) fields.hidden = null; // back on the menu
+    if (Object.keys(fields).length) changes.push({ op: 'item.update', id: raw.id, fields });
+  }
+  if (hideMissing) for (const it of config.menu.items) if (!seen.has(it.id) && !it.hidden) changes.push({ op: 'item.update', id: it.id, fields: { hidden: true } });
+  // Keep only changes that are valid one after the other, so the preview is exactly what will be saved.
+  let cfg = config; const ok = [];
+  for (const ch of changes) {
+    try { cfg = applyMenuChange(cfg, ch); ok.push(ch); }
+    catch (err) { skipped.push({ id: ch.id || ch.item?.id || ch.cat?.id, why: err.message }); }
+  }
+  changes.length = 0; changes.push(...ok);
+  return { changes, skipped, counts: { add: changes.filter((x) => x.op === 'item.add').length, update: changes.filter((x) => x.op === 'item.update' && !x.fields.hidden).length, hide: changes.filter((x) => x.fields?.hidden === true).length, categories: changes.filter((x) => x.op === 'cat.add').length } };
 }
 const slugId = (name, taken = []) => {
   const base = String(name).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 50) || 'item';
@@ -1233,7 +1362,7 @@ function mergeReports(zs) {
   return out;
 }
 
-return { VERSION, eur, toCents, splitVat, allocate, vatRate, ALLERGENS, roundCash, ROLES, kdsOnly, sessionNeeded, managerOnEvent, validateEvent, validateConfig, pinHash, publicConfig, hourOf, validateMods, modsPrice, modsLabel, buildLine, sha256, initialState, orderTotals, unpaidByRate, itemsAmount, preparePayment, prepareRefund, refundableByRate, verifyChain, cashTaken, apply, check, reduce, applyMenuChange, slugId, adoptConfig, configVersion, tableStatus, buildReport, mergeReports };
+return { VERSION, eur, toCents, splitVat, allocate, vatRate, ALLERGENS, roundCash, ROLES, kdsOnly, sessionNeeded, managerOnEvent, validateEvent, validateConfig, pinHash, publicConfig, hourOf, validateMods, modsPrice, modsLabel, buildLine, sha256, initialState, orderTotals, unpaidByRate, itemsAmount, preparePayment, prepareRefund, refundableByRate, verifyChain, ONLINE_STAFF, ONLINE_SOURCES, onlineOrderId, onlineStatus, cashTaken, apply, check, reduce, applyMenuChange, menuImportChanges, slugId, adoptConfig, configVersion, tableStatus, buildReport, mergeReports };
 })();
 const __store = (() => {
 // store.js: local-first event store for the browser.
@@ -1334,6 +1463,20 @@ class Store {
     if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'Could not revoke');
   }
 
+  // Manager calls to the server (menu import, integration keys). Throws with the server's message.
+  async managerCall(pathname, body, managerToken) {
+    if (this.mode !== 'server') throw new Error('Needs the TableFlow server: connect first');
+    const r = await fetch(pathname, { method: 'POST', headers: this.headers(), body: JSON.stringify({ ...body, token: managerToken }) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || 'The server refused this');
+    return j;
+  }
+  async importMenu(menu, { hideMissing = false, apply = false }, managerToken) {
+    const j = await this.managerCall('api/menu/import', { menu, hideMissing, apply }, managerToken);
+    if (apply) { await this.reloadConfig(); this.configChanged = false; }
+    return j;
+  }
+
   headers() { return this.key ? { 'x-tf-key': this.key, 'Content-Type': 'application/json' } : { 'Content-Type': 'application/json' }; }
 
   // Current view = confirmed state + my events that the server has not confirmed yet.
@@ -1429,6 +1572,8 @@ class Store {
         }
         await this.pull();
         this.online = true;
+        // Website orders held back or a broken link to the website: shown as an alert on every tablet.
+        fetch('api/health', { headers: this.headers(), cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).then((h) => { if (h) { this.onlineInfo = h.online ? { held: h.online.held || [], error: h.online.lastError } : null; this.emitChange({}); } }).catch(() => {});
         // anything still in the outbox that the server already has is harmless: it de-duplicates by id
         this.emitChange({});
         this.flush();
@@ -1454,7 +1599,12 @@ class Store {
     let st = this.base.state; let seq = this.base.seq; const mine = new Set(this.outbox.map((e) => e.id));
     const sys = [];
     for (const e of events) {
-      if (e.type.startsWith('sys.')) { sys.push(e); if (e.type === 'sys.config' && e.configVersion !== this.config?.configVersion) this.reloadConfig(); continue; }
+      if (e.type.startsWith('sys.')) {
+        sys.push(e);
+        if (e.type === 'sys.config' && e.configVersion !== this.config?.configVersion) this.reloadConfig();
+        if (e.type === 'sys.online') this.onlineInfo = { held: e.held || [], error: e.error || null };
+        continue;
+      }
       if (e.seq <= seq) continue;
       if (e.seq !== seq + 1) { this.pull().catch(() => {}); return; } // missed something: resync
       st = C.apply(this.config, st, e); seq = e.seq;
@@ -1533,7 +1683,7 @@ const ctx = (auth) => ({ device, staff: ui.user?.id || (ui.kdsMode ? 'kitchen' :
 const pilot = () => C.kdsOnly(cfg());
 const cfg = () => store.config;
 const S = () => store.state;
-const staffName = (id) => cfg().staff.find((s) => s.id === id)?.name || id || '';
+const staffName = (id) => (id === C.ONLINE_STAFF ? 'Online' : cfg().staff.find((s) => s.id === id)?.name || id || '');
 const isManager = () => ui.user && ['manager', 'admin'].includes(ui.user.role);
 const itemById = (id) => cfg().menu.items.find((i) => i.id === id);
 
@@ -1702,7 +1852,7 @@ function renderFloor() {
   if (takeaways.length) {
     html += '<div class="h-label">Takeaway</div><div class="tables">';
     for (const o of takeaways) {
-      html += `<div class="tcard occupied ${ui.orderId === o.id && ui.tableId == null ? 'selected' : ''}" data-act="open-order" data-id="${o.id}"><div class="tnum" style="font-size:15px">${esc(o.name || 'Takeaway')}</div><div class="tinfo">${mins(o.openedAt)} min · <span class="mono">${eur(C.orderTotals(c, o).due)}</span></div></div>`;
+      html += `<div class="tcard occupied ${ui.orderId === o.id && ui.tableId == null ? 'selected' : ''}" data-act="open-order" data-id="${o.id}"><div class="tnum" style="font-size:15px">${o.online ? '<span class="pp">WEB</span> ' : ''}${esc(o.name || 'Takeaway')}</div><div class="tinfo">${o.online?.readyAt ? `ready ${hm(o.online.readyAt)} · ` : ''}${mins(o.openedAt)} min · <span class="mono">${eur(C.orderTotals(c, o).due)}</span></div></div>`;
     }
     html += '</div>';
   }
@@ -1752,7 +1902,7 @@ function orderSide(where) {
   const lines = o.lines.length ? o.lines.map((l) => lineHtml(o, l, true)).join('') : '<div class="empty">No items yet</div>';
   const vatRows = Object.entries(t.byRate).map(([r, g]) => { const v = C.splitVat(g, Number(r)); return `<div class="tr"><span>incl. VAT ${r}%</span><span class="mono">${eur(v.vat)}</span></div>`; }).join('');
   return `<aside class="side"><div class="side-head row"><div class="grow"><div class="side-title">${esc(title)}</div>
-      <div class="side-sub">${o.type === 'takeaway' ? 'Takeaway' : `${o.covers || '?'} covers`} · ${esc(staffName(o.server))} · since ${hm(o.openedAt)}</div></div>
+      <div class="side-sub">${o.online ? `Online order ${esc(o.online.externalId)}${o.online.readyAt ? ` · ready ${hm(o.online.readyAt)}` : ''}${o.online.priceDiff ? ` · <span style="color:var(--orange)">website charged ${eur(o.online.priceDiff.website)}, menu says ${eur(o.online.priceDiff.menu)}</span>` : ''}<br>` : ''}${o.type === 'takeaway' ? 'Takeaway' : `${o.covers || '?'} covers`} · ${esc(staffName(o.server))} · since ${hm(o.openedAt)}</div></div>
       ${o.type === 'dinein' ? '<button class="btn sm ghost" data-act="covers">Covers</button>' : ''}
       ${o.tableId != null ? '<button class="btn sm ghost" data-act="move">Move</button>' : ''}</div>
     <div class="side-body">${lines}</div>
@@ -1864,6 +2014,7 @@ function renderKitchen() {
       return `<div class="ticket ${cls} ${!t.held && t.status !== 'ready' && m >= late ? 'late' : ''}">
         <div class="tk-head"><div><div class="tk-label">${esc(t.label)}</div><div class="tk-meta">${esc(c.stations[t.station] || t.station)} · ${esc(c.courses[t.course] || (t.course === 0 ? 'Drinks' : 'Course ' + t.course))}</div></div>
         <div style="text-align:right"><div class="tk-meta" style="color:${t.held ? 'var(--text3)' : m >= late ? 'var(--red)' : m >= warn ? 'var(--orange)' : 'var(--text2)'}" data-since="${t.firedAt || t.createdAt}">${t.held ? 'held' : m + ' min'}</div><span class="chip-st">${t.held ? 'wait' : t.status}</span></div></div>
+        ${t.online ? `<div class="tk-online"><span class="pp">${t.online.fulfil === 'delivery' ? 'DELIVERY' : 'PICKUP'}</span>${t.online.readyAt ? ` ready <b class="mono">${hm(t.online.readyAt)}</b>` : ''}${t.online.note ? `<div class="nt">! ${esc(t.online.note)}</div>` : ''}${(t.online.warnings || []).map((w) => `<div class="nt">⚠ ${esc(w)}</div>`).join('')}</div>` : ''}
         <div class="tk-body">${t.lines.map((l) => `<div class="tk-line ${l.void ? 'void' : ''}"><b class="mono">${l.qty}×</b> ${esc(l.name)}${l.seat ? ` <span class="dim">· s${l.seat}</span>` : ''}${l.mods ? `<div class="md">${esc(l.mods)}</div>` : ''}${l.note ? `<div class="nt">! ${esc(l.note)}</div>` : ''}</div>`).join('')}</div>
         <div class="tk-foot"><button class="bump" data-act="bump" data-id="${t.id}" ${t.held ? 'disabled' : ''}>${t.held ? 'Waiting for fire' : label[t.status]}</button></div></div>`;
     }).join('')}</div>` : '<div class="empty">No open tickets</div>'}</div>`;
@@ -2125,7 +2276,8 @@ function renderSettings() {
       <div class="row wrap" style="margin-top:10px">${store.mode === 'server' ? '<button class="btn sm" data-act="mode-local">Work without server</button>' : '<button class="btn sm" data-act="mode-server">Look for server</button>'}
       <button class="btn sm" data-act="set-key">Server key</button>
       ${store.mode === 'server' ? (LS.get('deviceLinked', false) ? '<span class="dim" style="font-size:12px">Linked with its own key</span>' : '<button class="btn sm primary" data-act="link-device">Link this tablet (manager)</button>') + '<button class="btn sm" data-act="list-devices">Linked tablets</button>' : ''}</div></div></div>
-    ${isManager() ? '<div class="card"><div class="h-label">Menu</div><div class="muted" style="font-size:13px">Prices, names, allergens, hidden dishes and new dishes. Saved on the server and sent to every tablet.</div><button class="btn primary" style="margin-top:10px" data-act="menu-editor">Edit the menu</button></div>' : ''}
+    ${isManager() ? `<div class="card"><div class="h-label">Menu</div><div class="muted" style="font-size:13px">Prices, names, allergens, hidden dishes and new dishes. Saved on the server and sent to every tablet.</div><div class="row wrap" style="margin-top:10px"><button class="btn primary" data-act="menu-editor">Edit the menu</button><button class="btn" data-act="menu-import">Import a menu file</button></div></div>
+      <div class="card"><div class="h-label">Online orders</div><div class="muted" style="font-size:13px">Orders from the website or another platform go straight to the kitchen screen. Each connection gets its own key, shown once.</div><button class="btn" style="margin-top:10px" data-act="integrations">Connections</button></div>` : ''}
     <div class="grid2"><div class="card"><div class="h-label">Printers</div><div class="muted" style="font-size:13px">Set printer addresses on the server in data/printers.json. Test each one here.</div>
       <div class="opts" style="margin-top:10px">${[...Object.keys(c.stations), 'receipt'].map((k) => `<button class="opt" data-act="print-test" data-t="${k}">${esc(c.stations[k] || 'Receipt')}</button>`).join('')}</div></div>
     <div class="card"><div class="h-label">Data</div><div class="row wrap"><button class="btn sm" data-act="export-all">Export everything (JSON)</button><button class="btn sm red" data-act="reset-device">Reset this device</button></div>
@@ -2142,6 +2294,9 @@ function alertsHtml() {
   const out = [];
   if (store.needsLink) out.push('<div class="warn"><span class="grow"><b>This tablet is not linked yet.</b> A manager links it once in Settings. Until then nothing is saved on the server.</span><button class="btn sm" data-act="tab" data-tab="settings">Settings</button></div>');
   if (store.authProblem) out.push('<div class="warn"><span class="grow"><b>The server refused this tablet\'s key.</b> It may have been revoked. A manager can link it again in Settings.</span></div>');
+  const oi = store.onlineInfo;
+  if (oi?.error) out.push(`<div class="warn"><span class="grow"><b>Website orders are not coming in:</b> ${esc(oi.error)}. Check the internet connection; the website still has every order.</span></div>`);
+  for (const h of oi?.held || []) out.push(`<div class="warn"><span class="grow"><b>Website order ${esc(h.externalId)}${h.name ? ' (' + esc(h.name) + ')' : ''} is waiting:</b> ${h.unknown?.length ? `dish(es) not on the TableFlow menu: ${esc(h.unknown.join(', '))}. Add them in the menu (or import the website menu); the order then comes in by itself.` : esc(h.why || '')}</span></div>`);
   if (store.configChanged) out.push('<div class="note"><span class="grow">The menu or settings changed on the server and were loaded.</span><button class="btn sm ghost" data-act="config-ack">OK</button></div>');
   for (const x of (S().rejectedPayments || []).filter((r) => !r.resolved)) {
     out.push(`<div class="warn"><span class="grow"><b>Payment not accepted:</b> ${eur(x.amount || 0)} ${esc(x.method || '')} on ${esc(x.device)} by ${esc(staffName(x.staff))} at ${hm(x.at)}. ${esc(x.msg)}. Refund the guest or charge the right bill again.</span>
@@ -2151,6 +2306,30 @@ function alertsHtml() {
     out.push(`<div class="warn"><span class="grow"><b>Not saved:</b> ${esc(x.type)}${x.amount ? ' ' + eur(x.amount) : ''} at ${hm(x.at)}. ${esc(x.msg)}</span><button class="btn sm ghost" data-act="dismiss-rejected" data-id="${esc(x.id)}">OK</button></div>`);
   }
   return out.join('');
+}
+
+// ---------- MENU IMPORT and ONLINE CONNECTIONS (manager) ----------
+function menuImportPreview(menu, p, tok) {
+  openModal(() => {
+    const m = modalState; const x = m.p;
+    const row = (ch) => ch.op === 'cat.add' ? `New category <b>${esc(ch.cat.name)}</b>`
+      : ch.op === 'item.add' ? `New dish <b>${esc(ch.item.name)}</b> · <span class="mono">${eur(ch.item.price)}</span>`
+      : ch.fields.hidden === true ? `Hide <b>${esc(itemById(ch.id)?.name || ch.id)}</b>`
+      : `<b>${esc(itemById(ch.id)?.name || ch.id)}</b>: ${Object.entries(ch.fields).map(([k, v]) => k === 'price' ? `price ${eur(itemById(ch.id)?.price ?? 0)} → ${eur(v)}` : k === 'hidden' ? 'back on the menu' : esc(k)).join(', ')}`;
+    return `<div class="modal-title">Import menu: check before saving</div>
+      <div class="modal-sub">${x.counts.add} new · ${x.counts.update} changed · ${x.counts.categories} new categories${x.counts.hide ? ` · ${x.counts.hide} hidden` : ''}${x.skipped.length ? ` · ${x.skipped.length} skipped` : ''}. Modifiers and kitchen settings in TableFlow stay as they are.</div>
+      <div style="max-height:46vh;overflow:auto"><table class="t">${x.changes.map((ch) => `<tr><td>${row(ch)}</td></tr>`).join('') || '<tr><td class="dim">Nothing to change: the menus already match.</td></tr>'}
+      ${x.skipped.map((k) => `<tr><td class="dim">Skipped ${esc(k.id ?? '?')}: ${esc(k.why)}</td></tr>`).join('')}</table></div>
+      <label class="row" style="margin-top:10px"><input type="checkbox" style="width:auto" data-act="menu-import-hide" ${m.hide ? 'checked' : ''}> <span>Hide dishes that are not in this file</span></label>
+      <div class="row" style="margin-top:14px"><button class="btn grow" data-act="modal-close">Cancel</button><button class="btn primary grow" data-act="menu-import-apply" ${x.changes.length ? '' : 'disabled'}>Save ${x.changes.length} change(s)</button></div>`;
+  }, { menu, p, tok, hide: false }, true);
+}
+function integrationsModal({ integrations, pull }, tok) {
+  openModal(() => `<div class="modal-title">Online connections</div><div class="modal-sub">A key can only hand in orders. Revoke it and it stops at once.</div>
+    ${pull ? `<div class="card"><b>Website (fetched by TableFlow)</b><div class="dim" style="font-size:12px">${pull.lastError ? `Problem: ${esc(pull.lastError)}` : pull.lastOkAt ? `Last checked ${hm(pull.lastOkAt)}` : 'Starting'}${pull.held.length ? ` · ${pull.held.length} order(s) waiting` : ''}</div></div>` : ''}
+    <table class="t">${integrations.map((x) => `<tr><td><b>${esc(x.name)}</b></td><td class="dim">${new Date(x.createdAt).toLocaleDateString('nl-BE')} · ${esc(staffName(x.by))}</td>
+      <td class="n">${x.revokedAt ? '<span class="dim">revoked</span>' : `<button class="btn sm red" data-act="int-revoke" data-n="${esc(x.name)}">Revoke</button>`}</td></tr>`).join('') || '<tr><td class="dim">No keys yet</td></tr>'}</table>
+    <div class="row" style="margin-top:14px"><button class="btn grow" data-act="modal-close">Close</button><button class="btn primary grow" data-act="int-create">+ New key</button></div>`, { tok }, true);
 }
 
 // ---------- MENU EDITOR (manager) ----------
@@ -2323,6 +2502,39 @@ const A = {
     if (store.mode === 'server' && !tok) return toast('Editing the menu needs the server: connect first', 'err');
     openMenuEditor(tok);
   }),
+  'menu-import': () => requireManager('import a menu', (mgr, tok) => {
+    if (store.mode !== 'server' || !tok) return toast('Importing needs the server: connect first', 'err');
+    const inp = document.createElement('input'); inp.type = 'file'; inp.accept = 'application/json,.json';
+    inp.onchange = async () => {
+      try {
+        const menu = JSON.parse(await inp.files[0].text());
+        const p = await store.importMenu(menu, {}, tok);
+        menuImportPreview(menu, p, tok);
+      } catch (err) { toast(err instanceof SyntaxError ? 'This file is not a menu export (JSON)' : err.message, 'err'); }
+    };
+    inp.click();
+  }),
+  'menu-import-apply': async () => {
+    const m = modalState; if (!m) return;
+    try { const r = await store.importMenu(m.menu, { hideMissing: m.hide, apply: true }, m.tok); closeModal(); toast(`Menu imported: ${r.changes.length} change(s)`, 'ok'); } catch (err) { toast(err.message, 'err'); }
+  },
+  'menu-import-hide': async (d, el) => { const m = modalState; try { m.hide = el.checked; m.p = await store.importMenu(m.menu, { hideMissing: m.hide }, m.tok); renderModal(); } catch (err) { toast(err.message, 'err'); } },
+  'integrations': () => requireManager('manage online connections', async (mgr, tok) => {
+    if (store.mode !== 'server' || !tok) return toast('Needs the server: connect first', 'err');
+    try { const j = await store.managerCall('api/integrations/list', {}, tok); integrationsModal(j, tok); } catch (err) { toast(err.message, 'err'); }
+  }),
+  'int-create': () => {
+    const tok = modalState?.tok;
+    promptBox('New connection', 'Name, for example "website" or "deliveroo"', { okLabel: 'Make key', onOk: async (name) => {
+      try {
+        const j = await store.managerCall('api/integrations/create', { name: name.trim() }, tok);
+        openModal(() => `<div class="modal-title">Key for ${esc(j.name)}</div><div class="modal-sub">Copy it into the other system now. It is shown only this once; TableFlow keeps only a fingerprint.</div>
+          <div class="card mono" style="word-break:break-all;user-select:all">${esc(j.integrationKey)}</div>
+          <div class="row" style="margin-top:14px"><button class="btn grow" data-act="modal-close">Done</button></div>`, {});
+      } catch (err) { toast(err.message, 'err'); }
+    } });
+  },
+  'int-revoke': async (d) => { const tok = modalState?.tok; try { await store.managerCall('api/integrations/revoke', { name: d.n }, tok); toast(`${d.n} revoked`, 'ok'); closeModal(); } catch (err) { toast(err.message, 'err'); } },
   'menu-cat': (d) => { ui.menuCat = d.id; renderModal(); },
   'menu-edit': (d) => menuItemForm(itemById(d.id), false),
   'menu-new': () => menuItemForm({}, true),

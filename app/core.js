@@ -259,8 +259,8 @@ export function modsLabel(menu, sel = []) {
 }
 
 // Build an order line from a menu item + selection (used by the POS before emitting an event).
-export function buildLine(config, item, { lineId, qty = 1, sel = [], seat = 0, course, note = '' }) {
-  const errs = validateMods(config.menu, item.groups || [], sel);
+export function buildLine(config, item, { lineId, qty = 1, sel = [], seat = 0, course, note = '' }, { noForcedChoices = false } = {}) {
+  const errs = noForcedChoices && !sel.length ? [] : validateMods(config.menu, item.groups || [], sel);
   if (errs.length) throw new Error(errs.join('; '));
   const line = {
     lineId, itemId: item.id, name: item.name, qty,
@@ -603,7 +603,10 @@ H['online.order'] = (s, e, c) => {
     // The guest already ordered and the website did not know: the kitchen sees it, nothing is refused.
     if (item.hidden) o.online.warnings.push(`${item.name} is hidden on the menu`);
     if (s.soldOut[item.id]) o.online.warnings.push(`${item.name} is sold out`);
-    const ref = buildLine(c, item, { lineId: `${e.orderId}.${i + 1}`, qty: l.qty, sel: [], seat: 0, course: 1, note: typeof l.note === 'string' ? l.note.slice(0, 200) : '' });
+    // The website does not ask TableFlow's choices (noodles, doneness...): the kitchen sees what is missing.
+    const missing = validateMods(c.menu, item.groups || [], []);
+    if (missing.length) o.online.warnings.push(`${item.name}: ${missing.join('; ')} (not asked online)`);
+    const ref = buildLine(c, item, { lineId: `${e.orderId}.${i + 1}`, qty: l.qty, sel: [], seat: 0, course: 1, note: typeof l.note === 'string' ? l.note.slice(0, 200) : '' }, { noForcedChoices: true });
     vatRate(c, 'takeaway', ref.vatClass);
     o.lines.push({ ...ref, status: 'pending', paidQty: 0, addedAt: e.at, by: ONLINE_STAFF });
   });
