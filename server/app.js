@@ -142,7 +142,7 @@ export function openTenant({ id, dir, configFile, log = console }) {
   // Accept events from a device. Every event is checked for shape first, then by the reducer
   // (permissions, money rules). Events the reducer rejects are still logged for the audit trail.
   t.ingest = async (events) => {
-    const accepted = []; const rejected = [];
+    const accepted = []; const rejected = []; const logged = [];
     for (const e of events) {
       const bad = C.validateEvent(e);
       if (bad) { rejected.push({ id: typeof e?.id === 'string' ? e.id.slice(0, 80) : null, msg: bad }); continue; }
@@ -157,7 +157,7 @@ export function openTenant({ id, dir, configFile, log = console }) {
       t.seen.add(e.id);
       fs.appendFileSync(LOG, JSON.stringify(rec) + '\n');
       const err = t.state.errors?.at(-1);
-      if (t.state === before || (err && err.id === e.id && before.errors?.at(-1) !== err)) rejected.push({ id: e.id, type: e.type, msg: err?.msg || 'Rejected' });
+      if (t.state === before || (err && err.id === e.id && before.errors?.at(-1) !== err)) { rejected.push({ id: e.id, type: e.type, msg: err?.msg || 'Rejected' }); logged.push(e.id); }
       accepted.push(rec);
       t.sinceSnap++;
       sideEffects(before, t.state, rec).catch((x) => log.error(`${id}: print error:`, x.message));
@@ -165,7 +165,7 @@ export function openTenant({ id, dir, configFile, log = console }) {
     }
     if (accepted.length) t.broadcast(accepted);
     if (t.sinceSnap >= 50) { t.writeSnapshot(); t.sinceSnap = 0; }
-    return { seq: t.seq, rejected };
+    return { seq: t.seq, rejected, logged: rejected.filter((x) => logged.includes(x.id)).map((x) => x.id) };
   };
 
   t.archiveFiles = () => fs.readdirSync(path.join(dir, 'archive')).filter((f) => /^z-\d{5}\.json$/.test(f)).sort();

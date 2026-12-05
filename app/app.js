@@ -14,18 +14,20 @@ const device = LS.get('device', null) || (() => { const d = 'POS' + Math.random(
 const ui = {
   tab: LS.get('tab', 'floor'), tableId: null, orderId: null, cat: null,
   kdsStations: LS.get('kdsStations', []), kdsMode: LS.get('kdsMode', false),
-  user: null, lastActivity: Date.now(), reportView: null,
+  user: null, token: null, lastActivity: Date.now(), reportView: null,
 };
-const ctx = () => ({ device, staff: ui.user?.id || (ui.kdsMode ? 'kitchen' : 'unknown') });
+// auth: PIN sessions from the server for the person doing it ({staff}) and for an approving manager ({approver}).
+const ctx = (auth) => ({ device, staff: ui.user?.id || (ui.kdsMode ? 'kitchen' : 'unknown'), auth: { staff: ui.token, ...(auth || {}) } });
+const pilot = () => C.kdsOnly(cfg());
 const cfg = () => store.config;
 const S = () => store.state;
 const staffName = (id) => cfg().staff.find((s) => s.id === id)?.name || id || '';
 const isManager = () => ui.user && ['manager', 'admin'].includes(ui.user.role);
 const itemById = (id) => cfg().menu.items.find((i) => i.id === id);
 
-function act(type, payload = {}) {
+function act(type, payload = {}, auth) {
   try {
-    const e = store.dispatch(type, payload, ctx());
+    const e = store.dispatch(type, payload, ctx(auth));
     return e;
   } catch (err) { toast(err.message, 'err'); return null; }
 }
@@ -55,29 +57,65 @@ function promptBox(title, label, { value = '', type = 'text', okLabel = 'OK', on
   setTimeout(() => $('prompt-in')?.focus(), 50);
 }
 
-// Manager approval: resolves with the approving staff, or null.
+// ---------- PIN check ----------
+// With a server the PIN is checked there (PINs never reach the tablet) and we get a session token.
+// Without network, a PIN that was checked on this tablet before still unlocks it (hash kept on the
+// device), but actions that need a server PIN check wait until the network is back.
+const pinLengths = () => cfg().pinLengths || [...new Set(cfg().staff.map((s) => String(s.pin || '').length).filter((n) => n >= 4))].sort((a, b) => a - b);
+const fullStaff = (x) => cfg().staff.find((s) => s.id === x.id) || x;
+async function verifyPin(pin) {
+  const c = cfg();
+  if (store.mode !== 'server') {
+    const st = c.staff.find((s) => s.pin && s.pin === pin);
+    return st ? { st, token: null } : { error: 'Wrong PIN' };
+  }
+  try {
+    const r = await store.login(pin);
+    if (r.error) return { error: r.error };
+    if (c.offlineLogin !== false) { const cache = LS.get('pinCache', {}); cache[C.pinHash(c, pin)] = r.staff; LS.set('pinCache', cache); }
+    return { st: fullStaff(r.staff), token: r.token };
+  } catch {
+    if (c.offlineLogin === false) return { error: 'Server not reachable' };
+    const hit = LS.get('pinCache', {})[C.pinHash(c, pin)];
+    return hit ? { st: fullStaff(hit), token: null, offline: true } : { error: 'Server not reachable, and this PIN was not used on this tablet before' };
+  }
+}
+// Called on each key press. Tries the PIN when it has a valid length. cb(result) when done.
+let pinBusy = false;
+async function tryPin(pin, onResult) {
+  const lens = pinLengths();
+  if (pinBusy || !lens.includes(pin.length)) return false;
+  pinBusy = true;
+  try {
+    const r = await verifyPin(pin);
+    if (r.st || pin.length >= Math.max(...lens) || r.error !== 'Wrong PIN') { onResult(r); return true; }
+    return false; // a longer PIN may still match
+  } finally { pinBusy = false; }
+}
+
+// Manager approval: then(manager, token).
 function requireManager(reason, then) {
-  if (isManager()) return then(ui.user);
-  pinModal(`Manager approval: ${reason}`, (st) => {
+  if (isManager()) return then(ui.user, ui.token);
+  pinModal(`Manager approval: ${reason}`, (st, token) => {
     if (!['manager', 'admin'].includes(st.role)) { toast('Needs a manager PIN', 'err'); return; }
-    then(st);
+    then(st, token);
   });
 }
 function pinModal(title, onOk, staffId = null) {
   openModal((m) => `<div class="modal-title">${esc(title)}</div><div class="modal-sub">Enter PIN</div>
-    <div class="pin-dots">${[0, 1, 2, 3].map((i) => `<i class="${m.pin.length > i ? 'f' : ''}"></i>`).join('')}</div>
+    <div class="pin-dots">${Array.from({ length: Math.max(...pinLengths()) }, (_, i) => `<i class="${m.pin.length > i ? 'f' : ''}"></i>`).join('')}</div>
     <div class="pinpad" style="margin-top:16px">${[1, 2, 3, 4, 5, 6, 7, 8, 9, 'C', 0, '⌫'].map((k) => `<button data-act="mpin" data-k="${k}">${k}</button>`).join('')}</div>
     <div class="row" style="margin-top:14px"><button class="btn grow" data-act="modal-close">Cancel</button></div>`, { pin: '', onPin: onOk, staffId });
 }
 function modalPinKey(k) {
-  const m = modalState; if (!m) return;
-  if (k === 'C') m.pin = ''; else if (k === '⌫') m.pin = m.pin.slice(0, -1); else if (m.pin.length < 6) m.pin += k;
-  if (m.pin.length >= 4) {
-    const st = cfg().staff.find((s) => s.pin === m.pin && (!m.staffId || s.id === m.staffId));
-    if (st) { const fn = m.onPin; closeModal(); fn(st); return; }
-    if (m.pin.length >= 6 || cfg().staff.every((s) => s.pin.length <= m.pin.length)) { toast('Wrong PIN', 'err'); m.pin = ''; }
-  }
+  const m = modalState; if (!m || pinBusy) return;
+  if (k === 'C') m.pin = ''; else if (k === '⌫') m.pin = m.pin.slice(0, -1); else if (m.pin.length < Math.max(...pinLengths())) m.pin += k;
   renderModal();
+  tryPin(m.pin, (r) => {
+    if (modalState !== m) return;
+    if (r.st && (!m.staffId || r.st.id === m.staffId)) { const fn = m.onPin; closeModal(); fn(r.st, r.token); render(); return; }
+    toast(r.error || 'Wrong person', 'err'); m.pin = ''; renderModal();
+  });
 }
 
 // ---------- lock screen ----------
@@ -88,25 +126,30 @@ function renderLock() {
   el.classList.add('open');
   el.innerHTML = `<div class="logo" style="font-size:22px;display:block">tableflow <em>OS</em></div>
     <div class="muted">${esc(cfg().location.name)} · device ${esc(device)}</div>
-    <div class="pin-dots">${[0, 1, 2, 3].map((i) => `<i class="${lockPin.length > i ? 'f' : ''}"></i>`).join('')}</div>
+    <div class="pin-dots">${Array.from({ length: Math.max(...pinLengths()) }, (_, i) => `<i class="${lockPin.length > i ? 'f' : ''}"></i>`).join('')}</div>
     <div class="pinpad">${[1, 2, 3, 4, 5, 6, 7, 8, 9, 'C', 0, '⌫'].map((k) => `<button data-act="lpin" data-k="${k}">${k}</button>`).join('')}</div>
     ${globalThis.TF_DEMO ? '<div class="note" style="max-width:420px;text-align:center">Demo PINs: Ana 1111 · Marc 2222 · Sam (manager) 9999 · Kitchen 0000</div>' : ''}
-    ${cfg().fiscalMode !== 'certified' ? '<div class="dim" style="font-size:12px;max-width:420px;text-align:center">Training mode. Receipts from this system are not valid VAT till receipts.</div>' : ''}`;
+    ${pilot() ? '<div class="pilot" style="max-width:420px;text-align:center">Kitchen-screen pilot. Payments, cash and hours stay on the main till.</div>' : cfg().fiscalMode !== 'certified' ? '<div class="dim" style="font-size:12px;max-width:420px;text-align:center">Training mode. Receipts from this system are not valid VAT till receipts.</div>' : ''}`;
 }
 function lockKey(k) {
-  if (k === 'C') lockPin = ''; else if (k === '⌫') lockPin = lockPin.slice(0, -1); else if (lockPin.length < 6) lockPin += k;
-  if (lockPin.length >= 4) {
-    const st = cfg().staff.find((s) => s.pin === lockPin);
-    if (st) { ui.user = st; lockPin = ''; ui.lastActivity = Date.now(); if (st.role === 'kitchen') ui.tab = 'kitchen'; render(); return; }
-    if (cfg().staff.every((s) => s.pin.length <= lockPin.length)) { toast('Wrong PIN', 'err'); lockPin = ''; }
-  }
+  if (pinBusy) return;
+  if (k === 'C') lockPin = ''; else if (k === '⌫') lockPin = lockPin.slice(0, -1); else if (lockPin.length < Math.max(...pinLengths())) lockPin += k;
   renderLock();
+  tryPin(lockPin, (r) => {
+    lockPin = '';
+    if (!r.st) { toast(r.error, 'err'); renderLock(); return; }
+    ui.user = r.st; ui.token = r.token; ui.lastActivity = Date.now();
+    if (r.offline) toast('Offline sign-in: orders work, manager actions wait for the network', 'err');
+    if (r.st.role === 'kitchen') ui.tab = 'kitchen';
+    render();
+  });
 }
 
 // ---------- top bar ----------
 function tabs() {
   if (ui.kdsMode) return [['kitchen', 'Kitchen'], ['settings', 'Settings']];
-  const t = [['floor', 'Floor'], ['order', 'Order'], ['kitchen', 'Kitchen'], ['reports', 'Reports'], ['staff', 'Staff & cash'], ['settings', 'Settings']];
+  let t = [['floor', 'Floor'], ['order', 'Order'], ['kitchen', 'Kitchen'], ['reports', 'Reports'], ['staff', 'Staff & cash'], ['settings', 'Settings']];
+  if (pilot()) t = t.filter(([k]) => !['reports', 'staff'].includes(k)); // money and hours stay on the main till
   if (ui.user?.role === 'kitchen') return t.filter(([k]) => ['kitchen', 'staff'].includes(k));
   return t;
 }
@@ -207,7 +250,7 @@ function orderSide(where) {
       ${nextCourse ? `<button class="btn block" data-act="fire" data-course="${nextCourse}">Fire ${esc(c.courses[nextCourse] || 'course ' + nextCourse)}</button>` : ''}
       <div class="row">${where === 'floor' ? '<button class="btn grow" data-act="tab" data-tab="order">+ Add items</button>' : ''}
         <button class="btn grow primary" data-act="send" ${pending ? '' : 'disabled'}>Send${pending ? ` (${pending})` : ''}</button></div>
-      <div class="row"><button class="btn grow green" data-act="pay" ${t.due > 0 && !pending ? '' : 'disabled'}>Pay ${eur(t.due)}</button>
+      <div class="row">${pilot() ? `<button class="btn grow green" data-act="close-elsewhere" ${!pending && o.lines.length ? '' : 'disabled'}>Paid on main till · ${eur(t.due)}</button>` : `<button class="btn grow green" data-act="pay" ${t.due > 0 && !pending ? '' : 'disabled'}>Pay ${eur(t.due)}</button>`}
         ${!o.lines.some((l) => l.status === 'sent') && !o.payments.length ? '<button class="btn red sm" data-act="cancel-order">Cancel</button>' : ''}</div>
     </div></aside>`;
 }
@@ -222,10 +265,11 @@ function renderOrder() {
   const items = c.menu.items.filter((i) => i.cat === ui.cat);
   return `<div class="pane"><div class="cats">${cats.map((k) => `<button class="chip ${ui.cat === k.id ? 'active' : ''}" data-act="cat" data-id="${k.id}">${esc(k.name)}</button>`).join('')}</div>
     <div class="menu-grid">${items.map((i) => `<button class="mi ${s.soldOut[i.id] ? 'out' : ''}" data-act="item" data-id="${i.id}">
-      ${counts[i.id] ? `<span class="cnt">${counts[i.id]}</span>` : ''}<div class="nm">${esc(i.name)}</div>
+      ${counts[i.id] ? `<span class="cnt">${counts[i.id]}</span>` : ''}<div class="nm">${esc(i.name)}</div>${i.allergens?.length ? `<div class="al">${esc(allergenText(i))}</div>` : ''}
       <div class="row"><span class="pr grow">${eur(i.price)}</span><span class="tag">${s.soldOut[i.id] ? 'sold out' : i.groups?.length ? 'options' : ''}</span></div></button>`).join('')}</div></div>${orderSide('order')}`;
 }
 
+const allergenText = (item) => item.allergens.map((a) => C.ALLERGENS[a] || a).join(', ') + (item.allergensChecked === false ? ' (not checked yet)' : '');
 function addItem(itemId) {
   const o = currentOrder(); const item = itemById(itemId);
   if (!o || !item) return;
@@ -259,7 +303,7 @@ function openModifiers(item) {
   openModal((m) => {
     const errs = C.validateMods(menu, item.groups, m.sel);
     const price = (item.price + C.modsPrice(menu, m.sel)) * m.qty;
-    return `<div class="modal-title">${esc(item.name)}</div><div class="modal-sub">${eur(item.price)} · ${esc(cfg().stations[item.station] || item.station)}</div>
+    return `<div class="modal-title">${esc(item.name)}</div><div class="modal-sub">${eur(item.price)} · ${esc(cfg().stations[item.station] || item.station)}${item.allergens?.length ? ` · contains ${esc(allergenText(item))}` : ''}</div>
       ${groupHtml(item.groups, m.sel, '')}
       <div class="mod-group"><div class="gname">Note for the kitchen</div><input id="mod-note" value="${esc(m.note)}" placeholder="e.g. no sesame, allergy" autocomplete="off"></div>
       <div class="errors">${esc(errs[0] || '')}</div>
@@ -349,7 +393,8 @@ function renderPay(m) {
   if (m.mode === 'seat') body = `<div class="opts">${seats.map((s) => `<button class="opt ${m.seat === s ? 'on' : ''}" data-act="pay-seat" data-seat="${s}">Seat ${s}</button>`).join('')}</div>`;
   const tipOpts = [0, Math.round(amount * 0.05), Math.round(amount * 0.1), (Math.ceil((amount + 1) / 500) * 500) - amount];
   const tendered = C.toCents(m.tendered || 0);
-  const change = m.method === 'cash' && tendered ? tendered - amount - m.tip : 0;
+  const rounding = m.method === 'cash' && amount === t.due ? C.roundCash(amount, c.cashRounding || 1) - amount : 0;
+  const change = m.method === 'cash' && tendered ? tendered - amount - rounding - m.tip : 0;
   return `<div class="row"><div class="grow"><div class="modal-title">Pay · ${o.tableId != null ? 'Table ' + o.tableId : esc(o.name || 'Takeaway')}</div>
       <div class="modal-sub">Bill ${eur(t.total)}${t.paid ? ` · paid ${eur(t.paid)} · left ${eur(t.due)}` : ''}</div></div></div>
     <div class="opts">${modes.map(([k, l]) => `<button class="opt ${m.mode === k ? 'on' : ''}" data-act="pay-mode" data-mode="${k}">${l}</button>`).join('')}</div>
@@ -357,12 +402,13 @@ function renderPay(m) {
     <div class="big-amount">${eur(amount)}${m.tip ? `<span class="muted" style="font-size:16px"> + tip ${eur(m.tip)}</span>` : ''}</div>
     <div class="h-label">Method</div><div class="opts">${[['card', 'Card'], ['cash', 'Cash'], ['qr', 'QR / app']].map(([k, l]) => `<button class="opt ${m.method === k ? 'on' : ''}" data-act="pay-method" data-m="${k}">${l}</button>`).join('')}</div>
     <div class="h-label">Tip</div><div class="opts">${tipOpts.map((v, i) => `<button class="opt ${m.tip === v ? 'on' : ''}" data-act="pay-tip" data-v="${v}">${['None', '5%', '10%', 'Round up'][i]} ${v ? `<span class="pp">${eur(v)}</span>` : ''}</button>`).join('')}<button class="opt" data-act="pay-tip-custom">Other</button></div>
+    ${rounding ? `<div class="muted" style="text-align:center">Cash, rounded to 5 cents: <b class="mono">${eur(amount + rounding + m.tip)}</b> (${rounding > 0 ? '+' : ''}${eur(rounding).replace('€ ', '')})</div>` : ''}
     ${m.method === 'cash' ? `<div class="h-label">Cash given</div><div class="row"><input id="tendered" inputmode="decimal" value="${esc(m.tendered)}" placeholder="0,00">${[2000, 5000, 10000].map((v) => `<button class="btn sm" data-act="tender" data-v="${v}">${eur(v)}</button>`).join('')}</div>
       ${tendered ? `<div class="big-amount" style="font-size:22px;color:${change < 0 ? 'var(--red)' : 'var(--green)'}">Change ${eur(Math.max(0, change))}</div>` : ''}` : ''}
     ${m.method === 'card' ? '<div class="note" style="margin-top:10px">Take the payment on the card terminal first, then confirm here. (Terminal link: next phase.)</div>' : ''}
     <label class="row" style="margin-top:12px"><input type="checkbox" style="width:auto" data-act="print-toggle" ${m.printServer ? 'checked' : ''}> <span class="muted">Print receipt on the receipt printer</span></label>
     <div class="row" style="margin-top:14px"><button class="btn grow" data-act="modal-close">Cancel</button>
-      <button class="btn grow green" data-act="charge" ${amount > 0 && change >= 0 ? '' : 'disabled'}>Confirm ${eur(amount + m.tip)}</button></div>`;
+      <button class="btn grow green" data-act="charge" ${amount > 0 && change >= 0 ? '' : 'disabled'}>Confirm ${eur(amount + rounding + m.tip)}</button></div>`;
 }
 function charge() {
   const m = modalState; const o = S().orders[m.orderId];
@@ -385,26 +431,27 @@ function charge() {
 function receiptText(r) {
   const c = cfg(); const L = []; const W = 40;
   const cols = (a, b) => a.slice(0, W - b.length - 1).padEnd(W - b.length) + b;
-  L.push(c.location.name, c.location.address, 'BTW ' + c.location.vatNo, '-'.repeat(W), `Ticket ${r.no}`, new Date(r.at).toLocaleString('nl-BE'), (r.table != null ? 'Tafel ' + r.table : 'Afhaal') + ' · ' + staffName(r.staff), '-'.repeat(W));
+  L.push(c.location.name, c.location.address, 'BTW ' + c.location.vatNo, '-'.repeat(W), ...(r.kind === 'refund' ? ['TERUGBETALING', `Op ticket ${r.refundOf}`, `Reden: ${r.reason || ''}`] : []), `Ticket ${r.no}${r.renumberedFrom ? ` (was ${r.renumberedFrom})` : ''}`, new Date(r.at).toLocaleString('nl-BE'), (r.table != null ? 'Tafel ' + r.table : 'Afhaal') + ' · ' + staffName(r.staff), '-'.repeat(W));
   for (const l of r.lines) { L.push(cols(`${l.qty} x ${l.name}`, eur(l.qty * l.unit).replace('€ ', ''))); if (l.mods) L.push('   ' + l.mods); }
   L.push('-'.repeat(W));
   if (r.partial) { L.push(cols('Totaal rekening', eur(r.orderTotal)), cols('Dit deel', eur(r.amount))); }
   L.push(cols('TOTAAL', eur(r.amount)));
   if (r.tip) L.push(cols('Fooi', eur(r.tip)));
-  L.push(cols('Betaald (' + r.method + ')', eur(r.amount + (r.tip || 0))), '-'.repeat(W), 'BTW%       Excl.       BTW       Incl.');
+  if (r.rounding) L.push(cols('Afronding', eur(r.rounding)));
+  L.push(cols((r.kind === 'refund' ? 'Terugbetaald (' : 'Betaald (') + r.method + ')', eur(r.amount + (r.tip || 0) + (r.rounding || 0))), '-'.repeat(W), 'BTW%       Excl.       BTW       Incl.');
   for (const b of r.byRate) L.push(`${String(b.rate).padStart(3)}% ${eur(b.net).padStart(11)} ${eur(b.vat).padStart(9)} ${eur(b.gross).padStart(11)}`);
   L.push('-'.repeat(W));
   if (c.fiscalMode !== 'certified') L.push('GEEN GELDIG BTW-KASTICKET', 'Testmodus / niet-gecertificeerd');
   L.push('Hash ' + r.hash.slice(0, 16));
   return L.join('\n');
 }
-function showReceipt(r, change, still) {
-  openModal(() => `<div class="modal-title">Paid ${eur(r.amount + (r.tip || 0))}</div>
-    <div class="modal-sub">${change > 0 ? `Give back <b>${eur(change)}</b> · ` : ''}${still ? 'Part of the bill is still open.' : 'Bill closed, table is free.'}</div>
+function showReceipt(r, change, still, viewOnly = false) {
+  openModal(() => `<div class="modal-title">${r.kind === 'refund' ? 'Refunded' : 'Paid'} ${eur(Math.abs(r.amount + (r.tip || 0) + (r.rounding || 0)))}</div>
+    <div class="modal-sub">${viewOnly ? esc(r.no) : `${change > 0 ? `Give back <b>${eur(change)}</b> · ` : ''}${r.kind === 'refund' ? 'Give the money back to the guest.' : still ? 'Part of the bill is still open.' : 'Bill closed, table is free.'}`}</div>
     <div class="receipt">${esc(receiptText(r))}</div>
     <div class="row" style="margin-top:14px"><button class="btn grow" data-act="print-receipt">Print here</button>
     ${still ? '<button class="btn grow primary" data-act="pay-again">Next payment</button>' : '<button class="btn grow primary" data-act="modal-close">Done</button>'}</div>`, { receipt: r });
-  if (!still) { ui.tableId = null; ui.orderId = null; }
+  if (!still && !viewOnly && r.kind !== 'refund') { ui.tableId = null; ui.orderId = null; }
 }
 function printText(text) {
   if (globalThis.TF_DEMO) { // the demo page cannot print: show what would come out of the printer
@@ -430,13 +477,16 @@ function reportHtml(rep, title, live) {
       <div class="kpi"><div class="l">Covers</div><div class="v">${rep.covers}</div></div>
       <div class="kpi"><div class="l">Per cover</div><div class="v">${eur(rep.avgPerCover)}</div></div>
       <div class="kpi"><div class="l">Tips</div><div class="v">${eur(rep.tips)}</div></div>
-      <div class="kpi"><div class="l">Voids</div><div class="v">${rep.voids.count} <span style="font-size:13px" class="muted">${eur(rep.voids.amount)}</span></div></div></div>
+      <div class="kpi"><div class="l">Voids</div><div class="v">${rep.voids.count} <span style="font-size:13px" class="muted">${eur(rep.voids.amount)}</span></div></div>
+      <div class="kpi"><div class="l">Refunds</div><div class="v">${rep.refunds?.count || 0} <span style="font-size:13px" class="muted">${eur(rep.refunds?.amount || 0)}</span></div></div></div>
+    ${rep.rejectedPayments?.length ? `<div class="warn" style="margin-bottom:12px">${rep.rejectedPayments.length} payment(s) taken on a tablet were not accepted: ${esc(rep.rejectedPayments.map((x) => `${eur(x.amount || 0)} ${x.method || ''} (${x.msg})${x.resolved ? ' · sorted: ' + x.resolved.note : ''}`).join('; '))}</div>` : ''}
+    ${rep.renumbered?.length ? `<div class="note" style="margin-bottom:12px">Renumbered receipts: ${esc(rep.renumbered.map((x) => `${x.printedAs} is now ${x.no}`).join(', '))}</div>` : ''}
     <div class="grid2"><div class="card"><div class="h-label">VAT</div><table class="t"><tr><th>Rate</th><th class="n">Excl.</th><th class="n">VAT</th><th class="n">Incl.</th></tr>
       ${rep.byRate.map((b) => `<tr><td>${b.rate}%</td><td class="n">${eur(b.net)}</td><td class="n">${eur(b.vat)}</td><td class="n">${eur(b.gross)}</td></tr>`).join('')}
       <tr><td><b>Total</b></td><td class="n">${eur(rep.gross - vatTotal)}</td><td class="n">${eur(vatTotal)}</td><td class="n"><b>${eur(rep.gross)}</b></td></tr></table></div>
     <div class="card"><div class="h-label">Payments</div><table class="t"><tr><th>Method</th><th class="n">#</th><th class="n">Amount</th><th class="n">Tips</th></tr>
       ${rep.byMethod.map((m) => `<tr><td>${esc(m.method)}</td><td class="n">${m.count}</td><td class="n">${eur(m.amount)}</td><td class="n">${eur(m.tips)}</td></tr>`).join('') || '<tr><td colspan="4" class="dim">No payments yet</td></tr>'}</table>
-      <div class="dim" style="font-size:12px;margin-top:8px">Receipts ${esc(rep.firstReceipt || '–')} to ${esc(rep.lastReceipt || '–')}</div></div></div>
+      <div class="dim" style="font-size:12px;margin-top:8px">${(rep.receiptRanges || []).map((x) => `${esc(x.device)}: ${esc(x.first)} to ${esc(x.last)}`).join(' · ') || `Receipts ${esc(rep.firstReceipt || '–')} to ${esc(rep.lastReceipt || '–')}`}${rep.rounding ? ` · cash rounding ${eur(rep.rounding)}` : ''}</div></div></div>
     <div class="grid2"><div class="card"><div class="h-label">Sales per hour</div><div class="bars">${range.map((h) => `<div class="b" style="height:${Math.round(((rep.hourly[h] || 0) / maxV) * 100)}%" title="${h}:00 ${eur(rep.hourly[h] || 0)}"></div>`).join('')}</div>
       <div class="bars-l">${range.map((h) => `<span>${h}</span>`).join('')}</div></div>
     <div class="card"><div class="h-label">Top dishes</div><table class="t">${rep.topItems.map((i) => `<tr><td>${esc(i.name)}</td><td class="n">${i.qty}</td><td class="n">${eur(i.amount)}</td></tr>`).join('') || '<tr><td class="dim">No sales yet</td></tr>'}</table></div></div>
@@ -449,18 +499,76 @@ function renderReports() {
   const s = S();
   let html = '<div class="pane">';
   if (cfg().fiscalMode !== 'certified') html += '<div class="warn" style="margin-bottom:12px">Training mode: these are management reports, not the official GKS Z-reports. A certified cash register is still required for VAT in Belgian horeca.</div>';
-  if (ui.reportView != null) {
+  if (typeof ui.reportView === 'string') {
+    html += periodHtml(ui.reportView);
+  } else if (ui.reportView != null) {
     const z = s.zReports.find((x) => x.zNo === ui.reportView);
     html += z ? reportHtml(z, `Z-report ${z.zNo}`, false) : '';
   } else {
     html += reportHtml(C.buildReport(cfg(), s), 'X-report (today, live)', true);
+    html += receiptsHtml();
   }
-  if (s.zReports.length) html += `<div class="card"><div class="h-label">Closed days</div><div class="opts">${s.zReports.slice(-30).reverse().map((z) => `<button class="opt" data-act="view-z" data-z="${z.zNo}">Z${z.zNo} · ${new Date(z.closedAt).toLocaleDateString('nl-BE')} · ${eur(z.gross)}</button>`).join('')}</div></div>`;
+  if (s.zReports.length) html += `<div class="card"><div class="h-label">Closed days</div>
+    <div class="opts" style="margin-bottom:8px">${[['p7', 'Last 7 days'], ['p30', 'Last 30 days'], ['pall', 'All closed days']].map(([k, l]) => `<button class="opt ${ui.reportView === k ? 'on' : ''}" data-act="view-period" data-p="${k}">${l}</button>`).join('')}</div>
+    <div class="opts">${s.zReports.slice(-30).reverse().map((z) => `<button class="opt" data-act="view-z" data-z="${z.zNo}">Z${z.zNo} · ${new Date(z.closedAt).toLocaleDateString('nl-BE')} · ${eur(z.gross)}</button>`).join('')}</div></div>`;
   return html + '</div>';
+}
+function periodZs(p) {
+  const zs = S().zReports;
+  return p === 'pall' ? zs : zs.slice(-(p === 'p7' ? 7 : 30));
+}
+function periodHtml(p) {
+  const zs = periodZs(p); const m = C.mergeReports(zs);
+  const vatTotal = m.byRate.reduce((a, b) => a + b.vat, 0);
+  const maxDay = Math.max(1, ...m.perDay.map((d) => d.gross));
+  return `<div class="row wrap" style="margin-bottom:12px"><div class="grow"><div style="font-size:18px;font-weight:600">${m.days} closed day(s): Z${m.fromZ} to Z${m.toZ}</div>
+      <div class="muted">${m.from ? new Date(m.from).toLocaleDateString('nl-BE') : ''} to ${m.to ? new Date(m.to).toLocaleDateString('nl-BE') : ''}</div></div>
+      <button class="btn sm" data-act="export-period" data-p="${p}">Export CSV</button><button class="btn sm ghost" data-act="report-live">Back to today</button></div>
+    ${m.chainProblems.length ? `<div class="warn" style="margin-bottom:12px">Receipt chain problems: ${esc(m.chainProblems.join('; '))}</div>` : ''}
+    <div class="kpis"><div class="kpi"><div class="l">Sales incl. VAT</div><div class="v">${eur(m.gross)}</div></div>
+      <div class="kpi"><div class="l">Per day</div><div class="v">${eur(m.avgPerDay)}</div></div>
+      <div class="kpi"><div class="l">Covers</div><div class="v">${m.covers}</div></div>
+      <div class="kpi"><div class="l">Per cover</div><div class="v">${eur(m.avgPerCover)}</div></div>
+      <div class="kpi"><div class="l">Tips</div><div class="v">${eur(m.tips)}</div></div>
+      <div class="kpi"><div class="l">Voids / refunds</div><div class="v">${eur(m.voids.amount)} <span style="font-size:13px" class="muted">/ ${eur(m.refunds.amount)}</span></div></div></div>
+    <div class="grid2"><div class="card"><div class="h-label">Sales per day</div><div class="bars">${m.perDay.map((d) => `<div class="b" style="height:${Math.round((d.gross / maxDay) * 100)}%" title="Z${d.zNo} ${eur(d.gross)}"></div>`).join('')}</div>
+      <div class="bars-l">${m.perDay.map((d) => `<span>${new Date(d.closedAt).toLocaleDateString('nl-BE', { day: 'numeric', month: 'numeric' })}</span>`).join('')}</div></div>
+    <div class="card"><div class="h-label">VAT</div><table class="t"><tr><th>Rate</th><th class="n">Excl.</th><th class="n">VAT</th><th class="n">Incl.</th></tr>
+      ${m.byRate.map((b) => `<tr><td>${b.rate}%</td><td class="n">${eur(b.net)}</td><td class="n">${eur(b.vat)}</td><td class="n">${eur(b.gross)}</td></tr>`).join('')}
+      <tr><td><b>Total</b></td><td class="n">${eur(m.gross - vatTotal)}</td><td class="n">${eur(vatTotal)}</td><td class="n"><b>${eur(m.gross)}</b></td></tr></table></div></div>
+    <div class="grid2"><div class="card"><div class="h-label">Payments</div><table class="t">${m.byMethod.map((x) => `<tr><td>${esc(x.method)}</td><td class="n">${x.count}</td><td class="n">${eur(x.amount)}</td></tr>`).join('')}</table></div>
+    <div class="card"><div class="h-label">Top dishes (from each day's top 10)</div><table class="t">${m.topItems.map((i) => `<tr><td>${esc(i.name)}</td><td class="n">${i.qty}</td><td class="n">${eur(i.amount)}</td></tr>`).join('')}</table></div></div>`;
+}
+function receiptsHtml() {
+  const s = S(); const list = s.receipts.slice().reverse();
+  if (!list.length) return '';
+  const refunded = {}; for (const f of s.refunds || []) refunded[f.receiptNo] = (refunded[f.receiptNo] || 0) + f.amount;
+  return `<div class="card"><div class="h-label">Receipts today</div><table class="t"><tr><th>Receipt</th><th>Time</th><th>Table</th><th>Method</th><th class="n">Amount</th><th></th></tr>
+    ${list.slice(0, 60).map((r) => `<tr><td class="mono">${esc(r.no)}${r.kind === 'refund' ? ` <span class="dim">refund of ${esc(r.refundOf)}</span>` : ''}</td><td>${hm(r.at)}</td><td>${r.table ?? 'takeaway'}</td><td>${esc(r.method)}</td><td class="n">${eur(r.amount)}${refunded[r.no] ? ` <span class="dim">(−${eur(refunded[r.no]).replace('€ ', '')})</span>` : ''}</td>
+      <td class="n"><button class="btn sm ghost" data-act="show-receipt" data-no="${esc(r.no)}">View</button>${r.kind !== 'refund' && (refunded[r.no] || 0) < r.amount ? ` <button class="btn sm" data-act="refund" data-no="${esc(r.no)}">Refund</button>` : ''}</td></tr>`).join('')}</table></div>`;
+}
+function startRefund(no) {
+  const r = S().receipts.find((x) => x.no === no); if (!r) return;
+  const left = r.amount - (S().refunds || []).filter((f) => f.receiptNo === no).reduce((a, f) => a + f.amount, 0);
+  requireManager(`refund on ${no}`, (mgr, tok) => promptBox('Refund', `Amount to give back (at most ${eur(left)})`, {
+    value: (left / 100).toFixed(2).replace('.', ','), inputmode: 'decimal', okLabel: 'Next',
+    onOk: (v) => setTimeout(() => promptBox('Reason for the refund', 'This is kept with the refund receipt', { okLabel: 'Refund', onOk: (reason) => {
+      if (!reason.trim()) return toast('A reason is needed', 'err');
+      try {
+        const pr = C.prepareRefund(cfg(), S(), { receiptNo: no, amount: C.toCents(v), device, at: new Date().toISOString(), refundId: uid(device), staff: ctx().staff, approvedBy: mgr.id, method: r.method, reason: reason.trim() });
+        if (act('payment.refund', pr, { approver: tok })) showReceipt(pr.receipt, 0, false);
+      } catch (err) { toast(err.message, 'err'); }
+    } }), 0),
+  }));
+}
+function exportPeriod(p) {
+  const rows = [['z', 'closed', 'gross', 'orders', 'covers']];
+  for (const d of C.mergeReports(periodZs(p)).perDay) rows.push([d.zNo, d.closedAt, (d.gross / 100).toFixed(2), d.orders, d.covers]);
+  download(`tableflow-${p}-days.csv`, rows.map((r) => r.map((x) => `"${String(x).replace(/"/g, '""')}"`).join(';')).join('\n'));
 }
 function reportText(rep, title) {
   const L = [cfg().location.name, title, `Dag ${rep.day}${rep.closedAt ? ' gesloten ' + new Date(rep.closedAt).toLocaleString('nl-BE') : ''}`, '-'.repeat(40)];
-  L.push(`Omzet incl. BTW   ${eur(rep.gross)}`, `Tickets           ${rep.receipts} (${rep.firstReceipt || '-'} .. ${rep.lastReceipt || '-'})`, `Couverts          ${rep.covers}`, `Fooien            ${eur(rep.tips)}`, `Annulaties        ${rep.voids.count} / ${eur(rep.voids.amount)}`, '-'.repeat(40), 'BTW%       Excl.       BTW       Incl.');
+  L.push(`Omzet incl. BTW   ${eur(rep.gross)}`, `Tickets           ${rep.receipts}`, ...(rep.receiptRanges || []).map((x) => `  ${x.device}: ${x.first} .. ${x.last}`), `Terugbetalingen   ${rep.refunds?.count || 0} / ${eur(rep.refunds?.amount || 0)}`, `Afronding cash    ${eur(rep.rounding || 0)}`, ...(rep.rejectedPayments?.length ? [`NIET AANVAARD     ${rep.rejectedPayments.length} betaling(en)`] : []), `Couverts          ${rep.covers}`, `Fooien            ${eur(rep.tips)}`, `Annulaties        ${rep.voids.count} / ${eur(rep.voids.amount)}`, '-'.repeat(40), 'BTW%       Excl.       BTW       Incl.');
   for (const b of rep.byRate) L.push(`${String(b.rate).padStart(3)}% ${eur(b.net).padStart(11)} ${eur(b.vat).padStart(9)} ${eur(b.gross).padStart(11)}`);
   L.push('-'.repeat(40));
   for (const m of rep.byMethod) L.push(`${m.method.padEnd(8)} ${String(m.count).padStart(4)}  ${eur(m.amount).padStart(12)}`);
@@ -509,8 +617,24 @@ function renderSettings() {
       <div class="opts" style="margin-top:10px">${[...Object.keys(c.stations), 'receipt'].map((k) => `<button class="opt" data-act="print-test" data-t="${k}">${esc(c.stations[k] || 'Receipt')}</button>`).join('')}</div></div>
     <div class="card"><div class="h-label">Data</div><div class="row wrap"><button class="btn sm" data-act="export-all">Export everything (JSON)</button><button class="btn sm red" data-act="reset-device">Reset this device</button></div>
       <div class="dim" style="font-size:12px;margin-top:8px">TableFlow ${C.VERSION} · ${esc(c.location.name)} · fiscal mode: ${esc(c.fiscalMode)}</div></div></div>
+    ${pilot() ? `<div class="card"><div class="h-label">Kitchen-screen pilot</div><div class="pilot">Payments, cash drawers, hours and Z-reports stay on the main (certified) till. TableFlow only runs the floor and the kitchen screens.</div>
+      <button class="btn red" style="margin-top:10px" data-act="end-service">End service (clear the kitchen screens)</button></div>` : ''}
     ${errs.length ? `<div class="card"><div class="h-label">Last rejected actions</div>${errs.map((e) => `<div class="dim" style="font-size:12px">${esc(e.type)}: ${esc(e.msg)}</div>`).join('')}</div>` : ''}
     <div class="note">${esc(c.fiscalNote || '')}</div></div>`;
+}
+
+// ---------- alerts: money that a tablet took but the system did not accept ----------
+function alertsHtml() {
+  if (!ui.user && !ui.kdsMode) return '';
+  const out = [];
+  for (const x of (S().rejectedPayments || []).filter((r) => !r.resolved)) {
+    out.push(`<div class="warn"><span class="grow"><b>Payment not accepted:</b> ${eur(x.amount || 0)} ${esc(x.method || '')} on ${esc(x.device)} by ${esc(staffName(x.staff))} at ${hm(x.at)}. ${esc(x.msg)}. Refund the guest or charge the right bill again.</span>
+      <button class="btn sm" data-act="resolve-rejected" data-id="${esc(x.id)}">Mark sorted out</button></div>`);
+  }
+  for (const x of store.rejected.filter((r) => !(S().rejectedPayments || []).some((p) => p.id === r.id))) {
+    out.push(`<div class="warn"><span class="grow"><b>Not saved:</b> ${esc(x.type)}${x.amount ? ' ' + eur(x.amount) : ''} at ${hm(x.at)}. ${esc(x.msg)}</span><button class="btn sm ghost" data-act="dismiss-rejected" data-id="${esc(x.id)}">OK</button></div>`);
+  }
+  return out.join('');
 }
 
 // ---------- render ----------
@@ -523,6 +647,7 @@ function render() {
   const scroll = document.querySelector('.pane')?.scrollTop || 0;
   const sideScroll = document.querySelector('.side-body')?.scrollTop || 0;
   $('main').innerHTML = PANELS[ui.tab]();
+  $('alerts').innerHTML = alertsHtml();
   const p = document.querySelector('.pane'); if (p) p.scrollTop = scroll;
   const sb = document.querySelector('.side-body'); if (sb) sb.scrollTop = sideScroll;
   renderLock();
@@ -559,13 +684,13 @@ const A = {
   'item': (d) => addItem(d.id),
   'qty': (d) => { const o = currentOrder(); const l = o.lines.find((x) => x.lineId === d.line); act('line.update', { orderId: o.id, lineId: l.lineId, qty: l.qty + Number(d.d) }); },
   'seat': (d) => { const o = currentOrder(); const l = o.lines.find((x) => x.lineId === d.line); const max = Math.max(o.covers || 1, 1); act('line.update', { orderId: o.id, lineId: l.lineId, seat: (l.seat || 0) >= max ? 0 : (l.seat || 0) + 1 }); },
-  'course': (d) => { const o = currentOrder(); const l = o.lines.find((x) => x.lineId === d.line); const order = [0, 1, 2, 3]; act('line.update', { orderId: o.id, lineId: l.lineId, course: order[(order.indexOf(l.course) + 1) % order.length] }); },
+  'course': (d) => { const o = currentOrder(); const l = o.lines.find((x) => x.lineId === d.line); const order = Object.keys(cfg().courses || { 0: 1, 1: 1, 2: 1, 3: 1 }).map(Number).sort((x, y) => x - y); act('line.update', { orderId: o.id, lineId: l.lineId, course: order[(order.indexOf(l.course) + 1) % order.length] }); },
   'note': (d) => { const o = currentOrder(); const l = o.lines.find((x) => x.lineId === d.line); promptBox('Note for the kitchen', l.name, { value: l.note, onOk: (v) => act('line.update', { orderId: o.id, lineId: l.lineId, note: v.trim() }) }); },
   'void': (d) => {
     const o = currentOrder(); const l = o.lines.find((x) => x.lineId === d.line);
     promptBox(`Void ${l.qty}× ${l.name}`, 'Reason (kept in the report)', { okLabel: 'Void', onOk: (reason) => {
       if (!reason.trim()) return toast('A reason is needed', 'err');
-      requireManager('void ' + l.name, (mgr) => { act('line.void', { orderId: o.id, lineId: l.lineId, reason: reason.trim(), approvedBy: mgr.id }); render(); });
+      requireManager('void ' + l.name, (mgr, tok) => { act('line.void', { orderId: o.id, lineId: l.lineId, reason: reason.trim(), approvedBy: mgr.id }, { approver: tok }); render(); });
     } });
   },
   'send': () => {
@@ -603,16 +728,30 @@ const A = {
   'print-z': (d) => { const z = S().zReports.find((x) => x.zNo === Number(d.z)); if (z) printText(reportText(z, 'Z-RAPPORT ' + z.zNo)); },
   'view-z': (d) => { ui.reportView = Number(d.z); render(); },
   'report-live': () => { ui.reportView = null; render(); },
-  'close-day': () => requireManager('close the day', () => confirmBox('Close the day?', 'This stores the Z-report and starts a new business day. Open orders and open cash drawers block it.', 'Close day', () => {
+  'close-day': () => requireManager('close the day', (mgr, tok) => confirmBox('Close the day?', 'This stores the Z-report and starts a new business day. Open orders and open cash drawers block it.', 'Close day', () => {
     const rep = C.buildReport(cfg(), S());
     if (store.mode === 'local') exportCsv();
-    if (act('day.close', {})) { toast('Day closed', 'ok'); printText(reportText({ ...rep, closedAt: new Date().toISOString() }, 'Z-RAPPORT ' + rep.day)); }
+    if (act('day.close', { approvedBy: mgr.id }, { approver: tok })) { toast('Day closed', 'ok'); printText(reportText({ ...rep, closedAt: new Date().toISOString() }, 'Z-RAPPORT ' + rep.day)); }
   }, true)),
   'clock': (d) => {
-    const go = () => { act(d.ev, { staff: d.staff }); render(); };
-    if (isManager() || ui.user?.id === d.staff) return go();
-    pinModal(`${staffName(d.staff)}: confirm`, (st) => { if (st.id === d.staff || ['manager', 'admin'].includes(st.role)) go(); else toast('Wrong person', 'err'); });
+    // The person confirms with their own PIN, or a manager confirms for them (approvedBy).
+    const go = (extra, auth) => { act(d.ev, { staff: d.staff, ...extra }, auth); render(); };
+    if (ui.user?.id === d.staff) return go({}, { staff: ui.token });
+    if (isManager()) return go({ approvedBy: ui.user.id }, { staff: null, approver: ui.token });
+    pinModal(`${staffName(d.staff)}: confirm`, (st, tok) => {
+      if (st.id === d.staff) go({}, { staff: tok });
+      else if (['manager', 'admin'].includes(st.role)) go({ approvedBy: st.id }, { staff: null, approver: tok });
+      else toast('Wrong person', 'err');
+    });
   },
+  'close-elsewhere': () => { const o = currentOrder(); if (!o) return; confirmBox('Bill paid on the main till?', 'The table is freed and the kitchen tickets are closed. TableFlow records no payment.', 'Yes, paid', () => { if (act('order.close', { orderId: o.id })) { ui.tableId = null; ui.orderId = null; } }); },
+  'end-service': () => requireManager('end the service', (mgr, tok) => confirmBox('End the service?', 'All tickets and finished orders are cleared. Open tables block this.', 'End service', () => { if (act('service.end', { approvedBy: mgr.id }, { approver: tok })) toast('Service ended', 'ok'); }, true)),
+  'refund': (d) => startRefund(d.no),
+  'show-receipt': (d) => { const r = S().receipts.find((x) => x.no === d.no); if (r) showReceipt(r, 0, false, true); },
+  'view-period': (d) => { ui.reportView = d.p; render(); },
+  'export-period': (d) => exportPeriod(d.p),
+  'dismiss-rejected': (d) => store.dismissRejected(d.id),
+  'resolve-rejected': (d) => requireManager('sort out a payment', (mgr, tok) => promptBox('How was it sorted out?', 'For example: refunded on the card terminal', { okLabel: 'Save', onOk: (note) => { if (note.trim()) act('rejected.resolve', { rejectedId: d.id, note: note.trim(), approvedBy: mgr.id }, { approver: tok }); } })),
   'drawer-open': () => promptBox('Open cash drawer', 'Float (cash in the drawer at the start)', { value: '150,00', inputmode: 'decimal', okLabel: 'Open', onOk: (v) => act('drawer.open', { float: C.toCents(v) }) }),
   'drawer-close': () => promptBox('Close cash drawer', 'Count the cash in the drawer and enter the total', { inputmode: 'decimal', okLabel: 'Close drawer', onOk: (v) => { if (act('drawer.close', { counted: C.toCents(v) })) { const d = S().drawerLog.at(-1); toast(d.variance === 0 ? 'Drawer is exact' : `Difference ${eur(d.variance)}`, d.variance === 0 ? 'ok' : 'err'); } } }),
   'dev-rename': () => { const v = $('dev-name').value.trim().toUpperCase().replace(/[^A-Z0-9]/g, ''); if (!v) return; if (S().chain[device]?.seq) return toast('This device already made receipts: keep its name', 'err'); LS.set('device', v); location.reload(); },
@@ -654,6 +793,7 @@ document.addEventListener('keydown', (ev) => {
 // ---------- boot ----------
 let lastErrCount = 0;
 store.on((info) => {
+  if (!store.config) return;
   if (store.lastError) { toast(store.lastError, 'err'); store.lastError = null; }
   for (const e of info.sys || []) if (e.type === 'sys.printError') toast(`Printer ${e.target}: ${e.msg}`, 'err');
   // new tickets ping on the kitchen screen
@@ -676,5 +816,14 @@ window.addEventListener('tf-download', (ev) => {
   openModal(() => `<div class="modal-title">${esc(name)}</div><div class="modal-sub">Downloads are off in the demo. This is the file content.</div><div class="receipt" style="max-height:50vh;overflow:auto">${esc(text.slice(0, 20000))}</div><div class="row" style="margin-top:14px"><button class="btn grow" data-act="modal-close">Close</button></div>`, {}, true);
 });
 
-store.init().then(() => { if (globalThis.TF_SEED && !Object.keys(store.state.orders).length && !store.state.zReports.length) globalThis.TF_SEED({ store, C, uid, ctx: (staff) => ({ device, staff }) }); render(); }).catch((err) => { document.body.innerHTML = `<div class="empty">Could not start: ${esc(err.message)}</div>`; });
+function keyScreen() {
+  document.getElementById('lock').classList.add('open');
+  document.getElementById('lock').innerHTML = `<div class="logo" style="font-size:22px;display:block">tableflow <em>OS</em></div>
+    <div class="muted" style="max-width:420px;text-align:center">This tablet is not linked to the restaurant's TableFlow server yet. Enter the server key (ask the manager).</div>
+    <input id="key-in" type="password" autocomplete="off" style="max-width:320px">
+    <button class="btn primary" id="key-ok">Link this tablet</button>`;
+  document.getElementById('key-ok').onclick = () => { const v = document.getElementById('key-in').value.trim(); if (v) { store.setKey(v); location.reload(); } };
+}
+store.init().then(() => {
+  if (!store.config && store.needsKey) return keyScreen(); if (globalThis.TF_SEED && !Object.keys(store.state.orders).length && !store.state.zReports.length) globalThis.TF_SEED({ store, C, uid, ctx: (staff) => ({ device, staff }) }); render(); }).catch((err) => { document.body.innerHTML = `<div class="empty">Could not start: ${esc(err.message)}</div>`; });
 if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});

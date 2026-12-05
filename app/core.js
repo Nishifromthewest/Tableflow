@@ -552,7 +552,7 @@ H['order.send'] = (s, e) => {
     s.tickets[id] = {
       id, orderId: o.id, table: o.tableId, label: o.tableId != null ? `T${o.tableId}` : (o.name || 'Takeaway'),
       type: o.type, station, course, held: course > firedUpTo, status: 'new', createdAt: e.at, firedAt: course > firedUpTo ? null : e.at,
-      server: o.server, lines: lines.map((l) => ({ lineId: l.lineId, qty: l.qty, name: l.name, mods: l.mods, note: l.note, seat: l.seat })),
+      server: o.server, lines: lines.map((l) => ({ lineId: l.lineId, qty: l.qty, name: l.name, mods: l.mods, note: l.note, seat: l.seat, ...(l.allergens ? { allergens: l.allergens } : {}) })),
       times: {},
     };
   }
