@@ -67,7 +67,7 @@ test('full dine-in flow: courses, kitchen, split payment, VAT, Z-report', () => 
   const l1 = line('karaage');                       // course 1 kitchen 11.00 food
   const l2 = line('wagyu', { sel: [{ g: 'doneness', o: 'mr' }] }); // course 2 kitchen 18.00
   const l3 = line('asahi', { qty: 2 });             // bar 2x6.00 alcohol
-  const l4 = line('water', { sel: [{ g: 'water', o: 'still' }] }); // bar 4.50 soft
+  const l4 = line('water', { sel: [{ g: 'water', o: 'still' }] }); // bar 4.50 soft (21% on site)
   s = run([ev('lines.add', { orderId: o, lines: [l1, l2, l3, l4] }), ev('order.send', { orderId: o })], s);
   const tickets = Object.values(s.tickets);
   assert.equal(tickets.length, 3); // kitchen_1, kitchen_2 (held), bar_0
@@ -82,8 +82,9 @@ test('full dine-in flow: courses, kitchen, split payment, VAT, Z-report', () => 
 
   const tot = C.orderTotals(config, s.orders[o]);
   assert.equal(tot.total, 1100 + 1800 + 1200 + 450);
-  assert.equal(tot.byRate[12], 1100 + 1800 + 450);
-  assert.equal(tot.byRate[21], 1200);
+  // on site (checked 6 Dec 2026): food 12%, soft drinks and alcohol 21%
+  assert.equal(tot.byRate[12], 1100 + 1800);
+  assert.equal(tot.byRate[21], 1200 + 450);
 
   // equal split in two
   const half = Math.ceil(tot.total / 2);
@@ -99,14 +100,14 @@ test('full dine-in flow: courses, kitchen, split payment, VAT, Z-report', () => 
   // VAT per rate across both receipts adds up to the order
   const g12 = r.flatMap((x) => x.byRate).filter((b) => b.rate === 12).reduce((a, b) => a + b.gross, 0);
   const g21 = r.flatMap((x) => x.byRate).filter((b) => b.rate === 21).reduce((a, b) => a + b.gross, 0);
-  assert.equal(g12, 3350); assert.equal(g21, 1200);
+  assert.equal(g12, 2900); assert.equal(g21, 1650);
   assert.deepEqual(C.verifyChain(r), []);
 
   const rep = C.buildReport(config, s);
   assert.equal(rep.gross, tot.total);
   assert.equal(rep.tips, 200);
   assert.equal(rep.covers, 2);
-  assert.equal(rep.byRate.find((b) => b.rate === 21).vat, 1200 - Math.round(1200 * 100 / 121));
+  assert.equal(rep.byRate.find((b) => b.rate === 21).vat, 1650 - Math.round(1650 * 100 / 121));
 
   s = run([ev('day.close', { staff: 'sam' })], s);
   assert.equal(s.zReports.length, 1);
@@ -528,4 +529,68 @@ test('menu import from the website: adds, updates, new categories, keeps modifie
   const h = C.menuImportChanges(config, exp, { hideMissing: true });
   assert.ok(h.counts.hide > 5);
   assert.throws(() => C.menuImportChanges(config, {}), /no items/);
+});
+
+// ---------- manager dashboard (v0.6) ----------
+test('dashboard: kitchen speed per station, late tickets, today and the week from closed days', () => {
+  const at = (min) => new Date(Date.UTC(2026, 11, 5, 18, min)).toISOString();
+  let s = run([ev('order.open', { orderId: 'D1', tableId: 1, covers: 3, at: at(0) }), ev('lines.add', { orderId: 'D1', lines: [line('karaage'), line('salmon-nigiri')], at: at(0) }), ev('order.send', { orderId: 'D1', at: at(0) })]);
+  const ks = Object.values(s.tickets);
+  const kit = ks.find((t) => t.station === 'kitchen'); const su = ks.find((t) => t.station === 'sushi');
+  s = run([ev('ticket.bump', { ticketId: kit.id, at: at(5) }), ev('ticket.bump', { ticketId: kit.id, at: at(10) }), ev('ticket.bump', { ticketId: su.id, at: at(4) }), ev('ticket.bump', { ticketId: su.id, at: at(25) })], s);
+  const k = C.kitchenStats(s, at(30));
+  assert.equal(k.avgMin, 17.5); assert.equal(k.late, 1);
+  assert.deepEqual(k.stations.map((x) => [x.station, x.avgMin]).sort(), [['kitchen', 10], ['sushi', 25]]);
+  let d = C.dashboard(config, s, at(30));
+  assert.equal(d.today.orders, 1); assert.equal(d.today.covers, 3); assert.equal(d.open.orders, 1);
+  assert.equal(d.week.thisWeek.services, 0);
+  s = pay(s, { orderId: 'D1', method: 'card' });
+  s = run([ev('day.close', { staff: 'sam', at: at(60) })], s);
+  assert.equal(s.serviceLog.length, 1);
+  assert.equal(s.serviceLog[0].sales, 1800); assert.equal(s.serviceLog[0].kitchen.avgMin, 17.5);
+  d = C.dashboard(config, s, at(120));
+  assert.equal(d.week.thisWeek.sales, 1800); assert.equal(d.week.thisWeek.orders, 1); assert.equal(d.week.lastWeek.services, 0);
+  assert.equal(d.today.orders, 0);
+  // eight days later it counts as last week
+  d = C.dashboard(config, s, new Date(Date.UTC(2026, 11, 13, 20)).toISOString());
+  assert.equal(d.week.thisWeek.services, 0); assert.equal(d.week.lastWeek.sales, 1800);
+});
+
+test('dashboard in the kitchen-screen pilot: no money, a summary per service', () => {
+  const pilot = { ...config, pilotMode: 'kds-only' };
+  let s = C.check(pilot, C.initialState(pilot), onl({ externalId: 'P1', orderId: 'web:P1' }));
+  s = C.check(pilot, s, ev('order.close', { orderId: 'web:P1' }));
+  s = C.check(pilot, s, ev('service.end', { staff: 'sam', at: '2026-12-05T22:00:00.000Z' }));
+  assert.equal(s.serviceLog[0].sales, null); assert.equal(s.serviceLog[0].online, 1);
+  const d = C.dashboard(pilot, s, '2026-12-06T10:00:00.000Z');
+  assert.equal(d.report, null); assert.equal(d.week.thisWeek.online, 1); assert.equal(d.week.thisWeek.sales, null);
+});
+
+test('activity log lines are readable and carry no secrets', () => {
+  const x = C.describeEvent(config, { type: 'line.void', staff: 'ana', approvedBy: 'sam', reason: 'wrong dish', at: 't', device: 'POS1', auth: { staff: 'secret' } });
+  assert.equal(x.who, 'Ana'); assert.match(x.text, /voided.*wrong dish.*approved by Sam/); assert.equal(x.kind, 'money');
+  assert.equal(JSON.stringify(x).includes('secret'), false);
+  assert.match(C.describeEvent(config, { type: 'payment.add', staff: 'ana', amount: 2550, method: 'card', at: 't' }).text, /25,50 card/);
+  assert.equal(C.describeEvent(config, { type: 'online.order', staff: 'online', externalId: 'ORD-1', name: 'Lena', lines: [{ itemId: 'karaage', qty: 2 }] }).who, 'Online');
+});
+
+test('stock: manager keeps the list, anyone counts, the report groups low and out per supplier', () => {
+  let s = run([
+    ev('stock.item', { staff: 'sam', item: { id: 'zalm', name: 'Zalm', unit: 'kg', supplier: 'Vishandel', min: 3 } }),
+    ev('stock.item', { staff: 'sam', item: { id: 'nori', name: 'Nori', unit: 'pak', supplier: 'Asia Food', min: 5 } }),
+    ev('stock.item', { staff: 'sam', item: { id: 'rijst', name: 'Sushirijst', unit: 'zak', supplier: 'Asia Food', min: 2 } }),
+  ]);
+  assert.throws(() => run([ev('stock.item', { staff: 'ana', item: { id: 'x', name: 'X' } })], s), /manager/);
+  s = run([ev('stock.count', { staff: 'kitchen', itemId: 'zalm', qty: 2.5, at: '2026-12-06T09:00:00.000Z' }), ev('stock.count', { itemId: 'nori', qty: 0, at: '2026-12-06T09:00:00.000Z' }), ev('stock.count', { itemId: 'rijst', qty: 10, at: '2026-12-01T09:00:00.000Z' })], s);
+  assert.throws(() => run([ev('stock.count', { itemId: 'zalm', qty: -1 })], s), /0 or more/);
+  assert.throws(() => run([ev('stock.count', { itemId: 'nope', qty: 1 })], s), /Unknown stock/);
+  const r = C.stockReport(s, '2026-12-06T10:00:00.000Z');
+  assert.equal(r.out, 1); assert.equal(r.low, 1);
+  assert.deepEqual(Object.keys(r.bySupplier).sort(), ['Asia Food', 'Vishandel']);
+  assert.deepEqual(r.stale, ['Sushirijst']);
+  assert.equal(s.stock.zalm.countedBy, 'kitchen');
+  // the list survives the end of the day
+  s = run([ev('day.close', { staff: 'sam' })], s);
+  assert.equal(Object.keys(s.stock).length, 3);
+  assert.equal(C.sessionNeeded(config, s, { type: 'stock.item' }), 'manager');
 });

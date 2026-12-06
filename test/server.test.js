@@ -508,3 +508,66 @@ test('website pull: "done" only for an order really closed at the till, also whe
   await t.onlinePull.tick();
   assert.deepEqual(posted.slice(1), [{ externalId: 'C1', status: 'done' }]);
 });
+
+test('activity log over the API: manager only, newest first, menu changes included, refused events marked', async () => {
+  const dir = tmp(); const K = 'restaurant-key-9';
+  const { call } = await start({ dataDir: dir, singleKey: K, onlinePull: false });
+  const sam = (await call('/api/login', { key: K, method: 'POST', body: { pin: '9999' } })).body.token;
+  const ana = (await call('/api/login', { key: K, method: 'POST', body: { pin: '1111' } })).body.token;
+  await call('/api/events', { key: K, method: 'POST', body: { events: [ev('order.open', { orderId: 'A1', tableId: 5, at: '2026-12-05T18:00:00.000Z' }), ev('order.open', { orderId: 'A2', tableId: 5, at: '2026-12-05T18:01:00.000Z' })] } });
+  await call('/api/menu', { key: K, method: 'POST', body: { token: sam, changes: [{ op: 'item.update', id: 'karaage', fields: { price: 1150 } }] } });
+  assert.equal((await call('/api/activity', { key: K, method: 'POST', body: { token: ana } })).status, 403);
+  const r = await call('/api/activity', { key: K, method: 'POST', body: { token: sam } });
+  const a = r.body.activity;
+  assert.equal(a[0].kind, 'menu'); assert.equal(a[0].who, 'Sam');
+  assert.deepEqual(a.filter((x) => x.kind === 'order').map((x) => [x.text, !!x.refused]), [['opened table 5', true], ['opened table 5', false]]);
+  assert.equal(JSON.stringify(a).includes(sam), false);
+});
+
+test('daily stock mail: off without mail.json, sends once a day after the set time, only when something is low', async () => {
+  const net = await import('node:net');
+  const got = [];
+  const smtp = net.createServer((c) => {
+    c.setEncoding('utf8'); let data = false; let body = '';
+    c.write('220 fake\r\n');
+    c.on('data', (d) => {
+      for (const line of d.split('\r\n').filter((x, i, a) => i < a.length - 1 || x)) {
+        if (data) { if (line === '.') { data = false; got.push(body); c.write('250 queued\r\n'); } else body += line + '\n'; continue; }
+        if (/^EHLO/.test(line)) c.write('250-fake\r\n250 AUTH LOGIN\r\n');
+        else if (line === 'AUTH LOGIN') c.write('334 VXNlcm5hbWU6\r\n');
+        else if (/^(MAIL|RCPT)/.test(line)) c.write('250 ok\r\n');
+        else if (line === 'DATA') { data = true; body = ''; c.write('354 go\r\n'); }
+        else if (line === 'QUIT') c.end('221 bye\r\n');
+        else c.write(got.authStep ? '235 ok\r\n' : (got.authStep = 1, '334 UGFzc3dvcmQ6\r\n'));
+      }
+    });
+  });
+  await new Promise((r) => smtp.listen(0, '127.0.0.1', r));
+  const dir = tmp(); const K = 'restaurant-key-9';
+  fs.writeFileSync(path.join(dir, 'mail.json'), JSON.stringify({ host: '127.0.0.1', port: smtp.address().port, secure: false, starttls: false, user: 'u', pass: 'p', from: 'TableFlow <stock@example.test>', to: ['chef@example.test'], at: '11:00' }));
+  const { app, call } = await start({ dataDir: dir, singleKey: K, onlinePull: false });
+  const t = app.reg.tenants.get('default');
+  const sam = (await call('/api/login', { key: K, method: 'POST', body: { pin: '9999' } })).body.token;
+  const send = (events) => call('/api/events', { key: K, method: 'POST', body: { events } });
+  await send([ev('stock.item', { staff: 'sam', auth: { staff: sam }, item: { id: 'zalm', name: 'Zalm', unit: 'kg', supplier: 'Vishandel', min: 3 } })]);
+  await send([ev('stock.count', { itemId: 'zalm', qty: 5 })]);
+  // nothing low: no mail
+  let r = await call('/api/stock/mail', { key: K, method: 'POST', body: { token: sam, send: true } });
+  assert.equal(r.body.nothing, true); assert.equal(got.length, 0);
+  await send([ev('stock.count', { itemId: 'zalm', qty: 1 })]);
+  r = await call('/api/stock/mail', { key: K, method: 'POST', body: { token: sam } });
+  assert.match(r.body.preview.text, /Vishandel[\s\S]*bijna op\s+Zalm: 1 kg/);
+  r = await call('/api/stock/mail', { key: K, method: 'POST', body: { token: sam, send: true } });
+  assert.equal(r.body.sent, true); assert.equal(got.length, 1);
+  assert.match(Buffer.from(got[0].split('\n\n').slice(1).join('').replace(/\s/g, ''), 'base64').toString('utf8'), /Zalm: 1 kg/);
+  // the daily timer: before 11:00 Brussels nothing, after it once
+  const at = (iso) => () => Date.parse(iso);
+  const { startStockMail, readMailConfig } = await import('../server/mail.js');
+  const sent = [];
+  const sched = startStockMail(t, readMailConfig(dir), { autoStart: false, now: at('2026-12-07T09:30:00Z'), send: async (c, m) => sent.push(m) });
+  await sched.tick(); assert.equal(sent.length, 0);           // 10:30 in Brussels
+  const later = startStockMail(t, readMailConfig(dir), { autoStart: false, now: at('2026-12-07T10:05:00Z'), send: async (c, m) => sent.push(m) });
+  await later.tick(); await later.tick(); assert.equal(sent.length, 1); // 11:05, once
+  assert.equal((await call('/api/stock/mail', { key: K, method: 'POST', body: { token: (await call('/api/login', { key: K, method: 'POST', body: { pin: '1111' } })).body.token } })).status, 403);
+  smtp.close();
+});
