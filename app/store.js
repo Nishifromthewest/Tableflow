@@ -99,7 +99,7 @@ export class Store {
 
   // Manager calls to the server (menu import, integration keys). Throws with the server's message.
   async managerCall(pathname, body, managerToken) {
-    if (this.mode !== 'server') throw new Error('Needs the TableFlow server: connect first');
+    if (this.mode !== 'server') throw new Error('Needs the Noren OS server: connect first');
     const r = await fetch(pathname, { method: 'POST', headers: this.headers(), body: JSON.stringify({ ...body, token: managerToken }) });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.error || 'The server refused this');
@@ -146,7 +146,7 @@ export class Store {
     if (e.type === 'day.close') {
       // No server to archive on: download the closed day so nothing is lost.
       const z = this.base.state.zReports.at(-1);
-      download(`tableflow-z${z.zNo}.json`, { z, config: this.config.location });
+      download(`noren-z${z.zNo}.json`, { z, config: this.config.location });
     }
   }
 

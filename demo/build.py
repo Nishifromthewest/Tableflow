@@ -24,7 +24,7 @@ config['location']['name'] = 'Demo Izakaya'
 html = read('index.html')
 html = html.replace('<link rel="manifest" href="manifest.webmanifest">\n', '').replace('<link rel="icon" href="icon.svg" type="image/svg+xml">\n', '')
 html = html.replace('<link rel="stylesheet" href="styles.css">', '<style>\n' + read('styles.css') + '\n</style>')
-html = html.replace('<title>TableFlow OS</title>', '<title>TableFlow OS demo</title>')
+html = html.replace('<title>Noren OS</title>', '<title>Noren OS demo</title>')
 script = ('<script>\nglobalThis.TF_DEMO = true;\nglobalThis.TF_CONFIG = ' + json.dumps(config, ensure_ascii=False) + ';\n' + seed + '\n</script>\n'
           '<script type="module">\n{\n' + core + store + 'const { Store, LS, uid, download } = __store;\n' + appjs + '\n}\n</script>')
 html = html.replace('<script type="module" src="app.js"></script>', script)
