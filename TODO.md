@@ -133,6 +133,10 @@ Last update: 5 Dec 2026 (v0.3.0, Satoshi, overnight sprint: see docs/platform-au
 - [ ] QR ordering and pay-at-table (P1)
 - [x] Online orders in (v0.5): push with integration keys, pull from a website, status back, menu import
 - [ ] Sold-out sync to the website during service
+- [x] Manager dashboard: today, week vs last week, kitchen speed, activity log (v0.6)
+- [x] Simple stock: list, counts, low/out, daily stock mail (v0.6). For NANI the website's stock list sends the mail
+- [ ] Stock: link dishes to stock (recipes) so counts go down with sales (P2)
+- [ ] Dashboard: export the week as CSV, and a weekly mail to the owner (P2)
 - [ ] Productize for other restaurants: onboarding script (tenant + menu import + keys), pricing page, support runbook (P1)
 - [ ] Reservations and waitlist, or integration with Zenchef (P1)
 - [ ] Loyalty program (P2)

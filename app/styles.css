@@ -205,3 +205,11 @@ table.t td.n,table.t th.n{text-align:right;font-family:var(--mono)}
 .tk-online{padding:6px 12px;border-bottom:1px dashed var(--border);font-size:13px;color:var(--text2)}
 .tk-online .pp,.tnum .pp{font-family:var(--mono);font-size:11px;letter-spacing:.04em;color:var(--bg);background:var(--accent);border-radius:4px;padding:1px 5px;margin-right:4px}
 .tk-online .nt{color:var(--orange);margin-top:2px}
+/* dashboard (v0.6) */
+.bar-row{display:grid;grid-template-columns:92px minmax(0,1fr) 90px;align-items:center;gap:10px;padding:5px 0}
+.bar-row .bl{color:var(--text2);font-size:13px}
+.bar-row .bar{height:10px;background:var(--bg3);border-radius:5px;overflow:hidden}
+.bar-row .bar i{display:block;height:100%;background:var(--accent);border-radius:5px}
+.bar-row .bv{text-align:right;font-size:13px}
+.st{font-size:11px;font-family:var(--mono);border-radius:4px;padding:1px 6px;margin-left:6px;background:var(--bg4);color:var(--text2)}
+.st.out{background:var(--red);color:#fff}.st.low{background:var(--orange);color:#111}.st.ok{color:var(--green)}
