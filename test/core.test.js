@@ -487,6 +487,10 @@ test('online order: only the integration sends it, unknown dishes are refused, p
   const hidden = { ...config, menu: { ...config.menu, items: config.menu.items.map((i) => (i.id === 'karaage' ? { ...i, hidden: true } : i)) } };
   const s2 = C.check(hidden, C.initialState(hidden), onl());
   assert.match(s2.orders['web:ORD-1'].online.warnings[0], /hidden/);
+  // a dish with a forced choice (ramen: noodles) is still cooked; the ticket says what was not asked online
+  const s3 = run([onl({ externalId: 'R1', orderId: 'web:R1', lines: [{ itemId: 'ramen', qty: 1 }], extTotal: null })]);
+  assert.match(s3.orders['web:R1'].online.warnings[0], /Ramen.*not asked online/i);
+  assert.throws(() => run([ev('order.open', { orderId: 'T1', tableId: 1 }), ev('lines.add', { orderId: 'T1', lines: [{ ...C.buildLine(config, item('ramen'), { lineId: 'RX', sel: [{ g: 'noodle', o: 'hard' }] }), sel: [] }] })]), /choose|match/);
   assert.ok(C.validateConfig({ ...config, staff: [...config.staff, { id: 'online', name: 'X', role: 'server', pin: '5555' }] }).some((p) => /reserved/.test(p)));
 });
 

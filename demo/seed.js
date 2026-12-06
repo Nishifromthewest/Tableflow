@@ -40,6 +40,10 @@ globalThis.TF_SEED = ({ store, C, uid, ctx }) => {
   const t8 = order(8, 6, [L('edamame', { qty: 2, sel: [{ g: 'salt', o: 'spicy' }] }), L('yakitori', { qty: 3, sel: [{ g: 'tare', o: 'tare' }] }), L('sashimi'), L('sake', { qty: 3, sel: [{ g: 'saketemp', o: 'warm' }] })], 11, 'ana');
   tickets(t8).filter((t) => t.station === 'kitchen').forEach((t) => d('ticket.bump', { ticketId: t.id, at: T(8) }));
   order(null, 0, [L('maki', { qty: 2, sel: [{ g: 'makifill', o: 'sake' }] }), L('cola')], 5, 'marc', { orderType: 'takeaway', name: 'Lotte' });
+  // two website orders (v0.5): they come in by themselves and go straight to the kitchen screen
+  d('online.order', { source: 'web', externalId: 'ORD-261206-7KQ2D', orderId: 'web:ORD-261206-7KQ2D', fulfil: 'takeaway', name: 'Lena', readyAt: T(-20), note: 'Spicy: medium', lines: [{ itemId: 'karaage', qty: 2 }, { itemId: 'salmon-nigiri', qty: 1 }], extTotal: 2900, at: T(9) }, 'online');
+  Object.values(store.state.tickets).filter((t) => t.orderId === 'web:ORD-261206-7KQ2D' && t.station === 'kitchen').forEach((t) => d('ticket.bump', { ticketId: t.id, at: T(6) }));
+  d('online.order', { source: 'web', externalId: 'ORD-261206-3MX8B', orderId: 'web:ORD-261206-3MX8B', fulfil: 'takeaway', name: 'Ward', readyAt: T(-35), note: '', lines: [{ itemId: 'ramen', qty: 1 }, { itemId: 'gyoza', qty: 1 }], at: T(2) }, 'online');
   d('table.reserve', { tableId: 11, reserved: true }, 'sam');
   d('item.soldout', { itemId: 'matcha-tiramisu', soldOut: true }, 'sam');
 };
