@@ -1,4 +1,6 @@
-# TableFlow OS v0.6
+# Noren OS v0.6 (code name TableFlow)
+
+The product is called **Noren OS** (see `docs/brand.md`). Inside the code it keeps its code name TableFlow.
 
 An offline-first restaurant POS, kitchen display and day-report system for tablets. It has no dependencies and needs only Node.js 20 or newer.
 

@@ -511,7 +511,7 @@ export function createApp({ dataDir, appDir = path.join(ROOT, 'app'), singleKey 
         if (url.pathname === '/api/print-test' && req.method === 'POST') {
           const { target } = await readBody(req);
           if (target !== 'receipt' && !t.config.stations?.[target]) return json(res, 400, { error: 'Unknown printer' });
-          const configured = await t.print(target, new Ticket().center().big().text('TableFlow').big(false).text(`Test print: ${target}`).text(new Date().toLocaleString('nl-BE')).cut());
+          const configured = await t.print(target, new Ticket().center().big().text('Noren OS').big(false).text(`Test print: ${target}`).text(new Date().toLocaleString('nl-BE')).cut());
           return json(res, 200, { ok: true, configured });
         }
         if (url.pathname === '/api/backup' && req.method === 'POST') {

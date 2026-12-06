@@ -1,4 +1,6 @@
-# CLAUDE.md: Tableflow OS (MVP)
+# CLAUDE.md: Noren OS (code name Tableflow, MVP)
+
+Brand: the product is sold as **Noren OS** (decided 6 Dec 2026, `docs/brand.md`). Use "Noren OS" in anything a user sees. Keep TableFlow in code, file names, storage keys and settings.
 
 Instructions for Claude when working on this folder. Read this file first, then `TODO.md`.
 
