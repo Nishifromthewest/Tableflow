@@ -146,10 +146,11 @@ function lockKey(k) {
 
 // ---------- top bar ----------
 function tabs() {
-  if (ui.kdsMode) return [['kitchen', 'Kitchen'], ['settings', 'Settings']];
-  let t = [['floor', 'Floor'], ['order', 'Order'], ['kitchen', 'Kitchen'], ['reports', 'Reports'], ['staff', 'Staff & cash'], ['settings', 'Settings']];
+  if (ui.kdsMode) return [['kitchen', 'Kitchen'], ['stock', 'Stock'], ['settings', 'Settings']];
+  let t = [['floor', 'Floor'], ['order', 'Order'], ['kitchen', 'Kitchen'], ['dashboard', 'Dashboard'], ['stock', 'Stock'], ['reports', 'Reports'], ['staff', 'Staff & cash'], ['settings', 'Settings']];
   if (pilot()) t = t.filter(([k]) => !['reports', 'staff'].includes(k)); // money and hours stay on the main till
-  if (ui.user?.role === 'kitchen') return t.filter(([k]) => ['kitchen', 'staff'].includes(k));
+  if (!isManager()) t = t.filter(([k]) => k !== 'dashboard');
+  if (ui.user?.role === 'kitchen') return t.filter(([k]) => ['kitchen', 'stock', 'staff'].includes(k));
   return t;
 }
 function renderTop() {
@@ -495,6 +496,87 @@ function reportHtml(rep, title, live) {
       ${rep.shifts.length ? `<div class="h-label">Hours</div><table class="t">${rep.shifts.map((sh) => `<tr><td>${esc(staffName(sh.staff))}</td><td>${hm(sh.in)}–${hm(sh.out)}</td><td class="n">${(sh.workedMs / 3600e3).toFixed(2)} h</td></tr>`).join('')}</table>` : ''}</div>
     <div class="card"><div class="h-label">Cash drawers</div>${rep.drawers.length ? `<table class="t"><tr><th>Device</th><th class="n">Expected</th><th class="n">Counted</th><th class="n">Diff.</th></tr>${rep.drawers.map((d) => `<tr><td>${esc(d.device)}</td><td class="n">${eur(d.expected)}</td><td class="n">${eur(d.counted)}</td><td class="n" style="color:${d.variance ? 'var(--orange)' : 'var(--green)'}">${eur(d.variance)}</td></tr>`).join('')}</table>` : '<div class="dim">No drawer closed yet</div>'}</div></div>`;
 }
+// ---------- DASHBOARD (manager) ----------
+// Today, this week against last week, kitchen speed, open orders, alerts, and the activity log.
+const pct = (a, b) => (b ? `${a >= b ? '+' : '−'}${Math.abs(Math.round((a - b) / b * 100))}%` : '');
+function renderDashboard() {
+  const c = cfg(); const d = C.dashboard(c, S(), new Date().toISOString());
+  const k = d.kitchen; const w = d.week;
+  const kpi = (l, v, sub = '') => `<div class="kpi"><div class="l">${l}</div><div class="v">${v}</div>${sub ? `<div class="dim" style="font-size:12px;margin-top:2px">${sub}</div>` : ''}</div>`;
+  const alerts = [
+    d.alerts.lateTickets ? `${d.alerts.lateTickets} ticket(s) over ${c.kdsLateMinutes || 20} min in the kitchen` : '',
+    d.alerts.rejectedPayments ? `${d.alerts.rejectedPayments} refused payment(s) to sort out` : '',
+    d.alerts.soldOut ? `${d.alerts.soldOut} dish(es) sold out` : '',
+    ...(store.onlineInfo?.held || []).map((h) => `Website order ${h.externalId} is waiting (dish not on the menu)`),
+  ].filter(Boolean);
+  const maxDay = Math.max(1, ...w.days.map((x) => (d.pilot ? x.orders : x.sales || 0)));
+  const items = {};
+  for (const o of Object.values(S().orders)) if (o.status !== 'cancelled') for (const l of o.lines) if (l.status !== 'void') (items[l.itemId] ||= { name: l.name, qty: 0 }).qty += l.qty;
+  const top = Object.values(items).sort((a, b) => b.qty - a.qty).slice(0, 8);
+  const row = (l, a, b, money) => `<tr><td>${l}</td><td class="n mono">${money ? (a == null ? '—' : eur(a)) : a}</td><td class="n mono dim">${money ? (b == null ? '—' : eur(b)) : b}</td><td class="n">${a != null && b ? pct(a, b) : ''}</td></tr>`;
+  return `<div class="pane">
+    ${alerts.length ? `<div class="warn" style="margin-bottom:12px">${alerts.map(esc).join(' · ')}</div>` : ''}
+    <div class="h-label">Today, live</div>
+    <div class="kpis">
+      ${d.pilot ? kpi('Sales', 'Main till', 'TableFlow takes no money in the pilot') : kpi('Sales incl. VAT', eur(d.report.gross), `${d.report.receipts} receipt(s) · tips ${eur(d.report.tips)}`)}
+      ${kpi('Orders', d.today.orders, `${d.open.orders} open now`)}
+      ${kpi('Guests', d.today.covers, d.pilot || !d.today.covers ? '' : `${eur(d.report.avgPerCover)} per guest`)}
+      ${kpi('Online orders', d.today.online, d.open.online ? `${d.open.online} still open` : '')}
+      ${kpi('Kitchen time', k.avgMin == null ? '—' : `${k.avgMin} min`, 'sent to ready, average')}
+      ${kpi('Late tickets', k.late + k.lateOpen, `over ${c.kdsLateMinutes || 20} min`)}
+    </div>
+    <div class="grid2">
+      <div class="card"><div class="h-label">This week against last week</div>
+        <table class="t"><tr><td></td><td class="n dim">Last 7 days</td><td class="n dim">7 days before</td><td></td></tr>
+        ${d.pilot ? '' : row('Sales', w.thisWeek.sales, w.lastWeek.sales, true)}
+        ${row('Orders', w.thisWeek.orders, w.lastWeek.orders)}${row('Guests', w.thisWeek.covers, w.lastWeek.covers)}
+        ${row('Online orders', w.thisWeek.online, w.lastWeek.online)}${row('Kitchen tickets', w.thisWeek.tickets, w.lastWeek.tickets)}</table>
+        <div class="dim" style="font-size:12px;margin-top:6px">Counts closed ${d.pilot ? 'services' : 'days'} only; today is added when it is closed.</div></div>
+      <div class="card"><div class="h-label">${d.pilot ? 'Orders' : 'Sales'} per ${d.pilot ? 'service' : 'day'}, last 7 days</div>
+        ${w.days.length ? w.days.map((x) => { const v = d.pilot ? x.orders : x.sales || 0; return `<div class="bar-row"><span class="bl">${new Date(x.at).toLocaleDateString('nl-BE', { weekday: 'short', day: 'numeric', month: 'numeric' })}</span><span class="bar"><i style="width:${Math.round(v / maxDay * 100)}%"></i></span><span class="mono bv">${d.pilot ? v : eur(v)}</span></div>`; }).join('') : '<div class="dim">Nothing closed yet this week.</div>'}</div>
+    </div>
+    <div class="grid2">
+      <div class="card"><div class="h-label">Kitchen per station, today</div>
+        <table class="t">${k.stations.map((x) => `<tr><td>${esc(c.stations[x.station] || x.station)}</td><td class="n mono">${x.tickets} ticket(s)</td><td class="n mono">${x.avgMin == null ? '—' : x.avgMin + ' min'}</td><td class="n ${x.late ? '' : 'dim'}">${x.late} late</td></tr>`).join('') || '<tr><td class="dim">No tickets yet</td></tr>'}</table></div>
+      <div class="card"><div class="h-label">Most ordered today</div>
+        <table class="t">${top.map((x) => `<tr><td>${esc(x.name)}</td><td class="n mono">${x.qty}×</td></tr>`).join('') || '<tr><td class="dim">No orders yet</td></tr>'}</table></div>
+    </div>
+    <div class="card"><div class="row"><div class="h-label grow">Activity log</div>
+      <div class="opts">${[['all', 'All'], ['money', 'Money'], ['order', 'Orders'], ['kitchen', 'Kitchen'], ['online', 'Online'], ['stock', 'Stock'], ['staff', 'Staff'], ['menu', 'Menu']].map(([kk, l]) => `<button class="opt ${(ui.actKind || 'all') === kk ? 'on' : ''}" data-act="act-kind" data-k="${kk}">${l}</button>`).join('')}
+      <button class="btn sm" data-act="activity">${ui.activity ? 'Refresh' : 'Show'}</button></div></div>
+      ${ui.activity ? `<table class="t">${ui.activity.filter((x) => (ui.actKind || 'all') === 'all' || x.kind === ui.actKind).slice(0, 150).map((x) => `<tr><td class="mono dim" style="white-space:nowrap">${hm(x.at)}</td><td><b>${esc(x.who)}</b> ${esc(x.text)}${x.refused ? ' <span style="color:var(--red)">· refused</span>' : ''}</td><td class="n dim">${esc(x.device)}</td></tr>`).join('') || '<tr><td class="dim">Nothing here yet</td></tr>'}</table>`
+        : `<div class="dim" style="font-size:13px">${store.mode === 'server' ? 'Who did what and when: orders, payments, voids, kitchen, menu changes.' : 'The activity log needs the TableFlow server.'}</div>`}</div>
+  </div>`;
+}
+
+// ---------- STOCK ----------
+// Count what is there; the list turns orange at the minimum and red at zero. Managers keep the list.
+function renderStock() {
+  const r = C.stockReport(S(), new Date().toISOString());
+  const groups = {};
+  for (const x of r.items) (groups[x.supplier || 'No supplier'] ||= []).push(x);
+  const badge = (x) => x.status === 'out' ? '<span class="st out">Out</span>' : x.status === 'low' ? '<span class="st low">Low</span>' : x.status === 'uncounted' ? '<span class="st">Not counted</span>' : '<span class="st ok">OK</span>';
+  return `<div class="pane"><div class="row wrap" style="margin-bottom:12px"><div class="grow"><div style="font-size:18px;font-weight:600">Stock</div>
+      <div class="muted">${r.out} out · ${r.low} low${r.stale.length ? ` · ${r.stale.length} not counted in 3 days` : ''}</div></div>
+      ${isManager() ? '<button class="btn sm" data-act="stock-mail">Daily mail</button><button class="btn sm primary" data-act="stock-new">+ Item</button>' : ''}</div>
+    ${r.items.length ? Object.entries(groups).sort(([a], [b]) => a.localeCompare(b)).map(([sup, list]) => `<div class="card"><div class="h-label">${esc(sup)}</div><table class="t">
+      ${list.map((x) => `<tr><td><b>${esc(x.name)}</b> ${badge(x)}<div class="dim" style="font-size:12px">minimum ${String(x.min).replace('.', ',')} ${esc(x.unit)}${x.countedAt ? ` · counted ${new Date(x.countedAt).toLocaleDateString('nl-BE')} ${hm(x.countedAt)} by ${esc(staffName(x.countedBy))}` : ''}</div></td>
+        <td class="n mono" style="font-size:18px">${x.qty == null ? '—' : String(x.qty).replace('.', ',')} <span class="dim" style="font-size:12px">${esc(x.unit)}</span></td>
+        <td class="n" style="white-space:nowrap"><button class="btn sm" data-act="stock-count" data-id="${esc(x.id)}">Count</button>${isManager() ? ` <button class="btn sm ghost" data-act="stock-edit" data-id="${esc(x.id)}">Edit</button>` : ''}</td></tr>`).join('')}</table></div>`).join('')
+      : `<div class="empty">No stock items yet.${isManager() ? ' Add the products you want to keep an eye on, with a minimum.' : ' A manager adds them.'}</div>`}</div>`;
+}
+function stockItemForm(x, mgr, tok) {
+  const isNew = !x;
+  openModal(() => `<div class="modal-title">${isNew ? 'New stock item' : 'Edit ' + esc(x.name)}</div>
+    <div class="col"><label class="muted">Name</label><input id="si-name" value="${esc(x?.name || '')}" maxlength="60">
+    <div class="row"><div class="grow"><label class="muted">Unit</label><input id="si-unit" value="${esc(x?.unit || '')}" placeholder="kg, pak, fles" maxlength="12"></div>
+      <div class="grow"><label class="muted">Minimum</label><input id="si-min" inputmode="decimal" value="${x?.min ?? ''}"></div></div>
+    <label class="muted">Supplier</label><input id="si-sup" value="${esc(x?.supplier || '')}" maxlength="60">
+    ${isNew ? '' : `<label class="row"><input type="checkbox" style="width:auto" id="si-hide" ${x.hidden ? 'checked' : ''}> <span>Not used any more (hide)</span></label>`}</div>
+    <div class="row" style="margin-top:14px"><button class="btn grow" data-act="modal-close">Cancel</button><button class="btn primary grow" data-act="stock-save">Save</button></div>`, { id: x?.id || null, mgr, tok });
+}
+const stockNum = (v) => { const n = Number(String(v).replace(',', '.').trim()); return String(v).trim() === '' || !Number.isFinite(n) ? null : n; };
+
 function renderReports() {
   const s = S();
   let html = '<div class="pane">';
@@ -722,7 +804,7 @@ async function menuSave() {
 }
 
 // ---------- render ----------
-const PANELS = { floor: renderFloor, order: renderOrder, kitchen: renderKitchen, reports: renderReports, staff: renderStaff, settings: renderSettings };
+const PANELS = { stock: renderStock, dashboard: renderDashboard, floor: renderFloor, order: renderOrder, kitchen: renderKitchen, reports: renderReports, staff: renderStaff, settings: renderSettings };
 function render() {
   if (!store.config) return;
   if (!tabs().some(([k]) => k === ui.tab)) ui.tab = tabs()[0][0];
@@ -873,6 +955,31 @@ const A = {
     } });
   },
   'int-revoke': async (d) => { const tok = modalState?.tok; try { await store.managerCall('api/integrations/revoke', { name: d.n }, tok); toast(`${d.n} revoked`, 'ok'); closeModal(); } catch (err) { toast(err.message, 'err'); } },
+  'stock-new': () => requireManager('add a stock item', (mgr, tok) => stockItemForm(null, mgr, tok)),
+  'stock-edit': (d) => requireManager('edit a stock item', (mgr, tok) => stockItemForm(S().stock[d.id], mgr, tok)),
+  'stock-save': () => {
+    const m = modalState; const name = $('si-name').value.trim(); const min = stockNum($('si-min').value);
+    if (!name) return toast('Give it a name', 'err');
+    if (min == null || min < 0) return toast('Minimum: a number, 0 or more', 'err');
+    const taken = Object.keys(S().stock || {});
+    const item = { id: m.id || C.slugId(name, taken).slice(0, 40), name, unit: $('si-unit').value.trim(), supplier: $('si-sup').value.trim(), min, ...(m.id ? { hidden: $('si-hide').checked } : {}) };
+    if (act('stock.item', { item, staff: m.mgr.id }, { staff: m.tok })) { closeModal(); toast('Saved', 'ok'); }
+  },
+  'stock-count': (d) => { const x = S().stock[d.id]; promptBox(`Count: ${x.name}`, `How many ${x.unit || ''} are there now?`, { value: x.qty == null ? '' : String(x.qty).replace('.', ','), inputmode: 'decimal', okLabel: 'Save', onOk: (v) => { const n = stockNum(v); if (n == null || n < 0) return toast('A number, 0 or more', 'err'); act('stock.count', { itemId: x.id, qty: n }); } }); },
+  'stock-mail': () => requireManager('see the daily stock mail', async (mgr, tok) => {
+    try {
+      const j = await store.managerCall('api/stock/mail', {}, tok);
+      openModal(() => `<div class="modal-title">Daily stock mail</div>
+        <div class="modal-sub">${j.configured ? `Every day at ${esc(j.at)} to ${esc(j.to.join(', '))}, only when something is low or out.${j.lastSentAt ? ` Last sent ${new Date(j.lastSentAt).toLocaleString('nl-BE')}.` : ''}${j.lastError ? ` Last problem: ${esc(j.lastError)}.` : ''}` : 'Off. To switch it on, put a mail.json with the mail account in the server\'s data folder (see the README).'}</div>
+        <div class="card" style="white-space:pre-wrap;font-size:13px;max-height:40vh;overflow:auto">${j.preview ? esc(j.preview.subject + '\n\n' + j.preview.text) : 'Nothing is low or out right now: no mail would be sent today.'}</div>
+        <div class="row" style="margin-top:14px"><button class="btn grow" data-act="modal-close">Close</button>${j.configured && j.preview ? '<button class="btn primary grow" data-act="stock-mail-send">Send now</button>' : ''}</div>`, { tok });
+    } catch (err) { toast(err.message, 'err'); }
+  }),
+  'stock-mail-send': async () => { const tok = modalState?.tok; try { const r = await store.managerCall('api/stock/mail', { send: true }, tok); closeModal(); toast(r.sent ? 'Stock mail sent' : (r.error || 'Nothing to send'), r.sent ? 'ok' : 'err'); } catch (err) { toast(err.message, 'err'); } },
+  'act-kind': (d) => { ui.actKind = d.k; render(); },
+  'activity': () => requireManager('see the activity log', async (mgr, tok) => {
+    try { ui.activity = (await store.managerCall('api/activity', { limit: 300 }, tok || ui.token)).activity; render(); } catch (err) { toast(err.message, 'err'); }
+  }),
   'menu-cat': (d) => { ui.menuCat = d.id; renderModal(); },
   'menu-edit': (d) => menuItemForm(itemById(d.id), false),
   'menu-new': () => menuItemForm({}, true),

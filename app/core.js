@@ -7,7 +7,7 @@
 //
 // Money is always integer cents. Menu prices INCLUDE VAT (Belgian consumer prices).
 
-export const VERSION = '0.5.0';
+export const VERSION = '0.6.0';
 
 // ---------- money ----------
 export const eur = (cents) => {
@@ -69,8 +69,8 @@ export const roundCash = (cents, step = 5) => (step > 1 ? Math.round(cents / ste
 
 // ---------- roles and permissions ----------
 export const ROLES = ['server', 'manager', 'admin', 'kitchen'];
-const KITCHEN_EVENTS = new Set(['ticket.bump', 'ticket.recall', 'item.soldout', 'clock.in', 'clock.out', 'break.start', 'break.end']);
-const MANAGER_EVENTS = new Set(['day.close', 'payment.refund', 'service.end', 'rejected.resolve']);
+const KITCHEN_EVENTS = new Set(['ticket.bump', 'ticket.recall', 'item.soldout', 'stock.count', 'clock.in', 'clock.out', 'break.start', 'break.end']);
+const MANAGER_EVENTS = new Set(['day.close', 'payment.refund', 'service.end', 'rejected.resolve', 'stock.item']);
 // Kitchen-screen pilot next to a certified till: TableFlow must not register money or hours.
 const MONEY_EVENTS = new Set(['payment.add', 'payment.refund', 'drawer.open', 'drawer.close', 'day.close', 'clock.in', 'clock.out', 'break.start', 'break.end']);
 export const kdsOnly = (config) => config.pilotMode === 'kds-only';
@@ -80,7 +80,7 @@ export const kdsOnly = (config) => config.pilotMode === 'kds-only';
 // it or who approved it must be a manager with a valid session.
 export function sessionNeeded(config, state, e) {
   switch (e.type) {
-    case 'day.close': case 'payment.refund': case 'service.end': case 'rejected.resolve': return 'manager';
+    case 'day.close': case 'payment.refund': case 'service.end': case 'rejected.resolve': case 'stock.item': return 'manager';
     case 'line.void': {
       const l = state.orders[e.orderId]?.lines.find((x) => x.lineId === e.lineId);
       return l && l.status !== 'pending' ? 'manager' : null;
@@ -313,6 +313,8 @@ export function initialState(config) {
     tables: Object.fromEntries((config.tables || []).map((t) => [t.id, { reserved: false, orderId: null }])),
     tickets: {},         // ticketId -> ticket
     soldOut: {},         // itemId -> true
+    stock: {},           // stock item id -> {name, unit, supplier, min, qty, countedAt, countedBy, hidden}; never cleared
+    serviceLog: [],      // one summary per closed service or day (last 120), for the manager dashboard
     onlineSeen: [],      // online order ids already taken in (last 2000), so a resend is not cooked twice
     receipts: [],        // receipts of the current business day
     chain: {},           // device -> {seq, hash}  (receipt numbering + hash chain, never reset)
@@ -781,11 +783,12 @@ H['order.close'] = (s, e) => {
 
 // Kitchen-screen pilot: end of service. Clears tickets and finished orders. No Z-report: the
 // certified till makes the legal one.
-H['service.end'] = (s, e) => {
+H['service.end'] = (s, e, c) => {
   const open = Object.values(s.orders).filter((o) => o.status === 'open');
   if (open.length) throw new Error(`${open.length} open order(s): close them first`);
   // The website still needs to hear how each online order ended (closed at the till or cancelled).
   s.onlineEnded = Object.fromEntries(Object.values(s.orders).filter((o) => o.online).map((o) => [o.id, o.status === 'cancelled' ? 'cancelled' : 'done']));
+  s.serviceLog = [...(s.serviceLog || []).slice(-119), serviceSummary(c, s, e.at, 'service')];
   s.orders = {}; s.tickets = {}; s.voids = [];
   for (const t of Object.values(s.tables)) { t.orderId = null; t.reserved = false; }
   s.lastServiceEnd = e.at;
@@ -798,6 +801,42 @@ H['rejected.resolve'] = (s, e) => {
   if (!e.note || typeof e.note !== 'string') throw new Error('Say how it was sorted out');
   x.resolved = { at: e.at, by: e.approvedBy || e.staff, note: e.note.slice(0, 200) };
 };
+
+// ---------- stock (simple counts, no recipes) ----------
+// A manager keeps the list (name, unit, supplier, minimum). Anyone, the kitchen too, counts.
+// "Low" = counted at or below the minimum; "out" = counted 0. The daily stock mail reads this.
+const STOCK_ID = /^[a-z0-9-]{1,40}$/;
+const qtyOk = (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1e6;
+H['stock.item'] = (s, e) => {
+  s.stock ||= {};
+  const x = e.item || {};
+  if (typeof x.id !== 'string' || !STOCK_ID.test(x.id)) throw new Error('Bad stock item id');
+  const cur = s.stock[x.id];
+  const name = x.name ?? cur?.name;
+  if (typeof name !== 'string' || !name.trim() || name.length > 60) throw new Error('Stock item needs a name');
+  const min = x.min ?? cur?.min ?? 0;
+  if (!qtyOk(min)) throw new Error('Minimum must be 0 or more');
+  const unit = String(x.unit ?? cur?.unit ?? '').slice(0, 12);
+  const supplier = String(x.supplier ?? cur?.supplier ?? '').slice(0, 60);
+  s.stock[x.id] = { id: x.id, name: name.trim(), unit, supplier, min, qty: cur?.qty ?? null, countedAt: cur?.countedAt ?? null, countedBy: cur?.countedBy ?? null, hidden: x.hidden ?? cur?.hidden ?? false };
+};
+H['stock.count'] = (s, e) => {
+  const it = s.stock?.[e.itemId];
+  if (!it || it.hidden) throw new Error('Unknown stock item');
+  if (!qtyOk(e.qty)) throw new Error('Count must be 0 or more');
+  it.qty = Math.round(e.qty * 100) / 100; it.countedAt = e.at; it.countedBy = e.staff;
+};
+// What to order: out, low, and items not counted for `staleDays`. Grouped by supplier.
+export function stockReport(state, nowIso, staleDays = 3) {
+  const now = Date.parse(nowIso);
+  const items = Object.values(state.stock || {}).filter((x) => !x.hidden);
+  const status = (x) => (x.qty == null ? 'uncounted' : x.qty <= 0 ? 'out' : x.qty <= x.min ? 'low' : 'ok');
+  const rows = items.map((x) => ({ ...x, status: status(x), stale: !x.countedAt || now - Date.parse(x.countedAt) > staleDays * 86400e3 }));
+  const bySupplier = {};
+  for (const r of rows.filter((x) => x.status === 'out' || x.status === 'low')) (bySupplier[r.supplier || 'No supplier'] ||= []).push(r);
+  for (const list of Object.values(bySupplier)) list.sort((a, b) => (a.status === b.status ? a.name.localeCompare(b.name) : a.status === 'out' ? -1 : 1));
+  return { out: rows.filter((x) => x.status === 'out').length, low: rows.filter((x) => x.status === 'low').length, stale: rows.filter((x) => x.stale).map((x) => x.name), bySupplier, items: rows.sort((a, b) => a.name.localeCompare(b.name)) };
+}
 
 H['clock.in'] = (s, e) => {
   if (s.clock[e.staff]) throw new Error('Already clocked in');
@@ -849,6 +888,7 @@ H['day.close'] = (s, e, c) => {
   s.zReports.push(z);
   s.day = { no: s.day.no + 1, openedAt: null };
   s.onlineEnded = Object.fromEntries(Object.values(s.orders).filter((o) => o.online).map((o) => [o.id, o.status === 'cancelled' ? 'cancelled' : 'done']));
+  s.serviceLog = [...(s.serviceLog || []).slice(-119), serviceSummary(c, s, e.at, 'day')];
   s.orders = {}; s.tickets = {}; s.receipts = []; s.voids = []; s.refunds = []; s.rejectedPayments = []; s.clockLog = []; s.drawerLog = [];
   for (const t of Object.values(s.tables)) { t.orderId = null; t.reserved = false; }
 };
@@ -976,12 +1016,116 @@ export function adoptConfig(config, state) {
     const key = s.tables[id].orderId ? null : id;
     if (key != null && !ids.has(Number(id)) && !ids.has(id)) delete s.tables[id];
   }
-  for (const k of ['refunds', 'rejectedPayments']) if (!Array.isArray(s[k])) s[k] = [];
+  for (const k of ['refunds', 'rejectedPayments', 'serviceLog']) if (!Array.isArray(s[k])) s[k] = [];
+  if (!s.stock || typeof s.stock !== 'object') s.stock = {};
   return s;
 }
 
 // A short fingerprint of a config, so tablets notice when the server's config changed.
 export const configVersion = (config) => sha256(JSON.stringify({ ...config, configVersion: undefined })).slice(0, 16);
+
+
+// ---------- manager dashboard ----------
+// Kitchen speed from the tickets: minutes from sent (or fired) to ready, per station.
+export function kitchenStats(state, nowIso, lateMin = 20) {
+  const now = Date.parse(nowIso);
+  const st = {}; let done = 0; let sum = 0; let late = 0; let open = 0; let lateOpen = 0;
+  for (const t of Object.values(state.tickets || {})) {
+    if (t.held) continue;
+    const start = Date.parse(t.firedAt || t.createdAt);
+    const ready = t.times?.ready || t.times?.served;
+    const x = (st[t.station] ||= { station: t.station, tickets: 0, done: 0, sumMin: 0, late: 0 });
+    x.tickets++;
+    if (ready) {
+      const m = Math.max(0, (Date.parse(ready) - start) / 60000);
+      x.done++; x.sumMin += m; done++; sum += m;
+      if (m >= lateMin) { x.late++; late++; }
+    } else {
+      open++;
+      if ((now - start) / 60000 >= lateMin) lateOpen++;
+    }
+  }
+  const stations = Object.values(st).map((x) => ({ station: x.station, tickets: x.tickets, avgMin: x.done ? Math.round(x.sumMin / x.done * 10) / 10 : null, late: x.late }));
+  return { tickets: done + open, done, open, lateOpen, late, avgMin: done ? Math.round(sum / done * 10) / 10 : null, stations };
+}
+// One line per closed service or day: what the dashboard shows for the week. Uses only the event's time.
+function serviceSummary(c, s, at, kind) {
+  const orders = Object.values(s.orders);
+  const k = kitchenStats(s, at, c.kdsLateMinutes || 20);
+  const sales = kind === 'day' ? s.receipts.reduce((a, r) => a + r.amount, 0) : null;
+  return {
+    at, kind, openedAt: s.day.openedAt || null,
+    orders: orders.filter((o) => o.status !== 'cancelled').length,
+    online: orders.filter((o) => o.online && o.status !== 'cancelled').length,
+    covers: orders.reduce((a, o) => a + (o.covers || 0), 0),
+    sales, voids: s.voids.length,
+    kitchen: { tickets: k.tickets, avgMin: k.avgMin, late: k.late },
+  };
+}
+// Everything the manager's dashboard shows, from the live state. `nowIso` comes from the caller.
+export function dashboard(config, state, nowIso) {
+  const pilotOnly = kdsOnly(config);
+  const today = serviceSummary(config, state, nowIso, pilotOnly ? 'service' : 'day');
+  today.live = true;
+  const k = kitchenStats(state, nowIso, config.kdsLateMinutes || 20);
+  const now = Date.parse(nowIso); const DAY = 86400e3;
+  const inDays = (from, to) => (state.serviceLog || []).filter((x) => { const t = now - Date.parse(x.at); return t >= from * DAY && t < to * DAY; });
+  const sum = (xs) => xs.reduce((a, x) => ({ orders: a.orders + x.orders, online: a.online + x.online, covers: a.covers + x.covers, sales: x.sales == null ? a.sales : (a.sales || 0) + x.sales, tickets: a.tickets + (x.kitchen?.tickets || 0), services: a.services + 1 }), { orders: 0, online: 0, covers: 0, sales: null, tickets: 0, services: 0 });
+  const thisWeek = sum(inDays(0, 7)); const lastWeek = sum(inDays(7, 14));
+  const openOrders = Object.values(state.orders).filter((o) => o.status === 'open');
+  return {
+    pilot: pilotOnly, today, kitchen: k,
+    open: { orders: openOrders.length, tables: openOrders.filter((o) => o.tableId != null).length, online: openOrders.filter((o) => o.online).length },
+    report: pilotOnly ? null : buildReport(config, state),
+    week: { thisWeek, lastWeek, days: inDays(0, 7).slice().reverse() },
+    alerts: {
+      rejectedPayments: (state.rejectedPayments || []).filter((x) => !x.resolved).length,
+      soldOut: Object.keys(state.soldOut || {}).length,
+      lateTickets: k.lateOpen,
+    },
+  };
+}
+
+// A readable line for the activity log. Never shows PINs or session tokens (they are never stored).
+export function describeEvent(config, e) {
+  const who = e.staff === ONLINE_STAFF ? 'Online' : (config.staff || []).find((x) => x.id === e.staff)?.name || e.staff || '?';
+  const appr = e.approvedBy ? ` (approved by ${(config.staff || []).find((x) => x.id === e.approvedBy)?.name || e.approvedBy})` : '';
+  const item = (id) => (config.menu?.items || []).find((i) => i.id === id)?.name || id;
+  const tbl = e.tableId != null ? `table ${e.tableId}` : 'takeaway';
+  const m = (v) => (Number.isInteger(v) ? eur(v) : '');
+  const T = {
+    'order.open': () => ['order', `opened ${tbl}${e.name ? ' · ' + e.name : ''}`],
+    'lines.add': () => ['order', `added ${(e.lines || []).map((l) => `${l.qty}× ${l.name || item(l.itemId)}`).join(', ')}`],
+    'line.update': () => ['order', 'changed an item'],
+    'line.void': () => ['money', `voided an item: ${e.reason || ''}${appr}`],
+    'order.send': () => ['kitchen', 'sent an order to the kitchen'],
+    'order.fire': () => ['kitchen', `fired course ${e.course}`],
+    'order.move': () => ['order', `moved an order to table ${e.toTable}`],
+    'order.covers': () => ['order', `set ${e.covers} guests`],
+    'order.cancel': () => ['order', 'cancelled an order'],
+    'order.close': () => ['order', 'closed an order (paid on the main till)'],
+    'online.order': () => ['online', `website order ${e.externalId} for ${e.name || 'a guest'}: ${(e.lines || []).map((l) => `${l.qty}× ${item(l.itemId)}`).join(', ')}`],
+    'ticket.bump': () => ['kitchen', `ticket ${e.to ? 'set to ' + e.to : 'moved on'}`],
+    'ticket.recall': () => ['kitchen', 'recalled a ticket'],
+    'item.soldout': () => ['kitchen', `${item(e.itemId)} ${e.soldOut ? 'sold out' : 'back on'}`],
+    'table.reserve': () => ['order', `${e.reserved ? 'reserved' : 'freed'} table ${e.tableId}`],
+    'payment.add': () => ['money', `took ${m(e.amount)} ${e.method || ''}${e.tip ? ' + tip ' + m(e.tip) : ''}${e.receipt?.no ? ' · receipt ' + e.receipt.no : ''}`],
+    'payment.refund': () => ['money', `refunded ${m(e.amount)}${e.reason ? ': ' + e.reason : ''}${appr}`],
+    'drawer.open': () => ['money', `opened the cash drawer with ${m(e.float)}`],
+    'drawer.close': () => ['money', `closed the cash drawer, counted ${m(e.counted)}`],
+    'day.close': () => ['money', `closed the day (Z)${appr}`],
+    'service.end': () => ['kitchen', `ended the service${appr}`],
+    'rejected.resolve': () => ['money', `sorted out a refused payment: ${e.note || ''}`],
+    'stock.item': () => ['stock', `set stock item ${e.item?.name || e.item?.id || ''}${e.item?.min != null ? ' (minimum ' + e.item.min + ')' : ''}`],
+    'stock.count': () => ['stock', `counted stock: ${e.itemId} = ${e.qty}`],
+    'clock.in': () => ['staff', `clocked in${appr}`],
+    'clock.out': () => ['staff', 'clocked out'],
+    'break.start': () => ['staff', 'started a break'],
+    'break.end': () => ['staff', 'ended a break'],
+  };
+  const [kind, text] = (T[e.type] || (() => ['other', e.type]))();
+  return { seq: e.seq ?? null, at: e.at, device: e.device, who, kind, text };
+}
 
 // ---------- derived views ----------
 export function tableStatus(state, tableId) {

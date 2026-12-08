@@ -16,6 +16,7 @@ import * as C from '../app/core.js';
 import { Ticket, kitchenTicket, receiptTicket, send } from './escpos.js';
 import { backup } from './backup.js';
 import { readPullConfig, startOnlinePull } from './online.js';
+import { readMailConfig, startStockMail, stockMail } from './mail.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const TENANT_ID = /^[a-z0-9-]{1,40}$/;
@@ -293,6 +294,30 @@ export function openTenant({ id, dir, configFile, log = console, onDayClosed = n
 
   t.menuImportPreview = (exported, opts) => C.menuImportChanges(config, exported, opts);
 
+  // Activity log for the manager: the newest events (this service or day, then the last archived one),
+  // as readable lines, plus menu changes. Newest first.
+  t.activity = (limit = 200) => {
+    const n = Math.max(1, Math.min(1000, Number(limit) || 200));
+    const lines = (f) => { try { return fs.readFileSync(f, 'utf8').split('\n').filter(Boolean); } catch { return []; } };
+    let raw = lines(LOG);
+    if (raw.length < n) {
+      const arch = fs.readdirSync(path.join(dir, 'archive')).filter((f) => /^events-.*\.jsonl$/.test(f)).sort();
+      if (arch.length) raw = [...lines(path.join(dir, 'archive', arch.at(-1))), ...raw];
+    }
+    const bad = new Set((t.state.errors || []).map((x) => x.id));
+    const out = [];
+    for (const l of raw.slice(-n)) {
+      let e; try { e = JSON.parse(l); } catch { continue; }
+      out.push({ ...C.describeEvent(config, e), ...(bad.has(e.id) ? { refused: true } : {}) });
+    }
+    for (const l of lines(path.join(dir, 'menu-changes.jsonl')).slice(-50)) {
+      let x; try { x = JSON.parse(l); } catch { continue; }
+      const who = (config.staff || []).find((st) => st.id === x.by)?.name || x.by;
+      out.push({ seq: null, at: x.at, device: 'server', who, kind: 'menu', text: `changed the menu (${x.changes.length} change${x.changes.length === 1 ? '' : 's'})` });
+    }
+    return out.sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0)).slice(0, n);
+  };
+
   t.archiveFiles = () => fs.readdirSync(path.join(dir, 'archive')).filter((f) => /^z-\d{5}\.json$/.test(f)).sort();
   t.readArchive = (f) => readJson(path.join(dir, 'archive', f), null);
   return t;
@@ -361,12 +386,15 @@ const readBody = (req, limit = 2e6) => new Promise((resolve, reject) => {
   req.on('error', reject);
 });
 
-export function createApp({ dataDir, appDir = path.join(ROOT, 'app'), singleKey = '', allowOpen = false, log = console, maxStreams = 50, backupDir = '', onlinePull = true, fetch = globalThis.fetch } = {}) {
+export function createApp({ dataDir, appDir = path.join(ROOT, 'app'), singleKey = '', allowOpen = false, log = console, maxStreams = 50, backupDir = '', onlinePull = true, fetch = globalThis.fetch, sendMailFn = null } = {}) {
   const reg = loadTenants({ dataDir, appDir, singleKey, allowOpen, log, backupDir });
   // Website orders: a restaurant with an online.json in its folder pulls them (server/online.js).
   for (const t of reg.tenants.values()) {
     const cfg = readPullConfig(t.dir);
     if (cfg) { t.onlinePull = startOnlinePull(t, cfg, { fetch, log, autoStart: onlinePull }); log.log(`${t.id}: online orders from ${new URL(cfg.feedUrl).host}`); }
+    // Daily stock mail: only with a mail.json in the restaurant's folder.
+    const mc = readMailConfig(t.dir);
+    if (mc) { t.stockMail = startStockMail(t, mc, { log, autoStart: onlinePull, ...(sendMailFn ? { send: sendMailFn } : {}) }); log.log(`${t.id}: daily stock mail at ${mc.at}`); }
   }
   const APP = path.resolve(appDir);
 
@@ -414,6 +442,21 @@ export function createApp({ dataDir, appDir = path.join(ROOT, 'app'), singleKey 
             if (!p.changes.length) return json(res, 200, { ok: true, ...p, configVersion: t.publicConfig.configVersion });
             return json(res, 200, { ok: true, ...p, configVersion: t.updateMenu(p.changes, t.sessionStaff(token)) });
           } catch (err) { return json(res, 400, { error: err.message }); }
+        }
+        if (url.pathname === '/api/stock/mail' && req.method === 'POST') {
+          // Manager: see the daily mail's settings and a preview; {send: true} sends it now.
+          const { token, send } = await readBody(req, 1e4);
+          if (!t.isManagerSession(token)) return json(res, 403, { error: 'Needs a manager PIN' });
+          const preview = stockMail(t.config, t.state, new Date().toISOString());
+          if (!t.stockMail) return json(res, 200, { configured: false, preview });
+          if (!send) return json(res, 200, { configured: true, ...t.stockMail.status(), preview });
+          const r = await t.stockMail.tick(true);
+          return json(res, r.error ? 502 : 200, { configured: true, ...r, ...t.stockMail.status() });
+        }
+        if (url.pathname === '/api/activity' && req.method === 'POST') {
+          const { token, limit } = await readBody(req, 1e4);
+          if (!t.isManagerSession(token)) return json(res, 403, { error: 'Needs a manager PIN' });
+          return json(res, 200, { activity: t.activity(limit) });
         }
         if (url.pathname.startsWith('/api/integrations/') && req.method === 'POST') {
           const { name, token } = await readBody(req, 1e4);
@@ -510,7 +553,7 @@ export function createApp({ dataDir, appDir = path.join(ROOT, 'app'), singleKey 
 
   const saveAll = () => { for (const t of reg.tenants.values()) t.writeSnapshot(); };
   const close = () => new Promise((resolve) => {
-    for (const t of reg.tenants.values()) { t.onlinePull?.stop(); for (const c of t.clients) c.end(); }
+    for (const t of reg.tenants.values()) { t.onlinePull?.stop(); t.stockMail?.stop(); for (const c of t.clients) c.end(); }
     saveAll(); server.close(() => resolve());
   });
   return { server, reg, saveAll, close };

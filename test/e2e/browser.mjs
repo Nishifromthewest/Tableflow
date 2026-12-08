@@ -203,6 +203,29 @@ if (!PILOT) {
     await shot(pos, 'integration-key');
     await act(pos, 'modal-close');
   });
+  await step('manager dashboard: today, kitchen per station, activity log from the server', async () => {
+    await act(pos, 'tab', '[data-tab="dashboard"]');
+    await pos.waitForFunction(() => document.body.textContent.includes('Kitchen per station'));
+    await act(pos, 'activity');
+    await pos.waitForTimeout(150);
+    if (await pos.$('#modal-card [data-k="9"]')) await pin(pos, '9999');
+    await pos.waitForFunction(() => /Sam.*changed the menu/.test(document.body.textContent), null, { timeout: 8000 });
+    await shot(pos, 'dashboard');
+  });
+  await step('stock: manager adds an item, a count below the minimum shows it as low', async () => {
+    await act(pos, 'tab', '[data-tab="stock"]');
+    await act(pos, 'stock-new');
+    await pos.fill('#si-name', 'Zalm'); await pos.fill('#si-unit', 'kg'); await pos.fill('#si-min', '3'); await pos.fill('#si-sup', 'Vishandel');
+    await act(pos, 'stock-save');
+    await pos.click('[data-act="stock-count"][data-id="zalm"]');
+    await pos.fill('#prompt-in', '1,5');
+    await act(pos, 'prompt-ok');
+    await pos.waitForFunction(() => document.querySelector('.st.low') && document.body.textContent.includes('1 low'));
+    await act(pos, 'stock-mail');
+    await pos.waitForFunction(() => document.querySelector('#modal-card')?.textContent.includes('Zalm: 1,5 kg'));
+    await shot(pos, 'stock');
+    await act(pos, 'modal-close');
+  });
 } else {
   await step('pilot: no Reports or Staff tab, no Pay button', async () => {
     const t = await pos.textContent('#nav');
