@@ -27,20 +27,78 @@ export class Ticket {
   toText() { return this.lines.join('\n'); }
 }
 
-export function kitchenTicket(config, t) {
+const hhmm = (iso) => new Date(iso).toLocaleTimeString('nl-BE', { hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Brussels' });
+const ORIGIN = { web: 'WEBSITE', app: 'APP', platform: 'LEVERPLATFORM' };
+
+// Station ticket: food for the kitchen and sushi counter, drinks for the bar. Printed when a course
+// is sent or fired. `opts.forPrinter` adds a line when a backup printer takes over.
+export function kitchenTicket(config, t, opts = {}) {
   const k = new Ticket();
   const station = config.stations?.[t.station] || t.station;
-  const time = new Date(t.firedAt || t.createdAt).toLocaleTimeString('nl-BE', { hour: '2-digit', minute: '2-digit' });
-  k.center().bold().big().text(t.label).big(false).text(`${station}  ·  ${config.courses?.[t.course] || 'Course ' + t.course}`).bold(false);
-  k.text(`${time}  ·  ${t.server || ''}`).left().line();
+  const drinks = t.course === 0;
+  if (opts.forPrinter) k.center().bold().text(`** VOOR ${opts.forPrinter} (die printer is uit) **`).bold(false);
+  if (opts.reprint) k.center().bold().text('** HERDRUK **').bold(false);
+  k.center().bold().big().text(t.label).big(false);
+  k.text(`${station}  -  ${drinks ? 'DRANKEN' : config.courses?.[t.course] || 'Gang ' + t.course}`).bold(false);
+  if (t.online || t.type === 'takeaway') {
+    k.bold().text(t.online ? `${ORIGIN[t.online.source] || 'ONLINE'} - ${t.online.fulfil === 'delivery' ? 'LEVERING' : 'AFHAAL'}` : 'AFHAAL').bold(false);
+    if (t.online?.readyAt) k.bold().big().text('Klaar om ' + hhmm(t.online.readyAt)).big(false).bold(false);
+  }
+  k.text(`${hhmm(t.firedAt || t.createdAt)}  -  ${t.server === 'online' ? 'online' : t.server || ''}`).left().line();
+  if (t.online?.note) k.bold().text('! ' + t.online.note).bold(false);
+  for (const w of t.online?.warnings || []) k.text('? ' + w);
+  if (t.online?.note || t.online?.warnings?.length) k.line();
   for (const l of t.lines) {
-    if (l.void) { k.text(`VOID ${l.qty}x ${l.name}`); continue; }
+    if (l.void) { k.text(`GESCHRAPT ${l.qty}x ${l.name}`); continue; }
     k.bold().big().text(`${l.qty}x ${l.name}`).big(false).bold(false);
     if (l.mods) k.text('   ' + l.mods);
     if (l.note) k.bold().text('   ! ' + l.note).bold(false);
-    if (l.seat) k.text('   seat ' + l.seat);
+    if (l.seat) k.text('   plaats ' + l.seat);
   }
   return k.line().beep().cut();
+}
+
+// Front-of-house copy: everything that was just sent for one order, grouped by station, so the
+// floor and the pass see the whole table on one slip.
+export function orderTicket(config, tickets, opts = {}) {
+  const k = new Ticket();
+  const t0 = tickets[0];
+  if (opts.forPrinter) k.center().bold().text(`** VOOR ${opts.forPrinter} (die printer is uit) **`).bold(false);
+  k.center().bold().big().text(t0.label).big(false).text('BESTELLING').bold(false);
+  k.text(`${hhmm(t0.createdAt)}  -  ${t0.server === 'online' ? 'online' : t0.server || ''}`).left().line();
+  const by = {};
+  for (const t of tickets) (by[t.station] ||= []).push(t);
+  for (const [st, list] of Object.entries(by)) {
+    k.bold().text((config.stations?.[st] || st).toUpperCase()).bold(false);
+    for (const t of list) for (const l of t.lines) {
+      if (l.void) continue;
+      k.text(`${t.held ? '(wacht) ' : ''}${l.qty}x ${l.name}`);
+      if (l.mods) k.text('   ' + l.mods);
+      if (l.note) k.text('   ! ' + l.note);
+    }
+  }
+  return k.line().cut();
+}
+
+// Pickup slip for takeaway and website orders: name, time, what goes in the bag, to tick off.
+export function pickupTicket(config, order, tickets, opts = {}) {
+  const k = new Ticket();
+  if (opts.forPrinter) k.center().bold().text(`** VOOR ${opts.forPrinter} (die printer is uit) **`).bold(false);
+  const on = order.online;
+  k.center().bold().big().text(order.name || 'Afhaal').big(false);
+  k.text(on ? `${ORIGIN[on.source] || 'ONLINE'} - ${on.fulfil === 'delivery' ? 'LEVERING' : 'AFHAAL'}` : 'AFHAAL').bold(false);
+  if (on?.readyAt) k.big().text(hhmm(on.readyAt)).big(false);
+  if (on?.externalId) k.text('Nr. ' + on.externalId);
+  k.left().line();
+  if (on?.note) k.bold().text('! ' + on.note).bold(false).line();
+  for (const t of tickets) for (const l of t.lines) {
+    if (l.void) continue;
+    k.text(`[ ] ${l.qty}x ${l.name}`);
+    if (l.mods) k.text('      ' + l.mods);
+  }
+  k.line();
+  for (const c of opts.checklist?.length ? opts.checklist : ['Alles in de zak, naam erop']) k.text('[ ] ' + c);
+  return k.cut();
 }
 
 export function receiptTicket(config, r) {

@@ -571,3 +571,81 @@ test('daily stock mail: off without mail.json, sends once a day after the set ti
   assert.equal((await call('/api/stock/mail', { key: K, method: 'POST', body: { token: (await call('/api/login', { key: K, method: 'POST', body: { pin: '1111' } })).body.token } })).status, 403);
   smtp.close();
 });
+
+// ---------- printers (v0.7): five printers, routes per station, zone override, backup ----------
+import net from 'node:net';
+import { normalize, targets, check as checkPrinters } from '../server/printers.js';
+
+function fakePrinter() {
+  const got = [];
+  const srv = net.createServer((s) => { const parts = []; s.on('data', (d) => parts.push(d)); s.on('end', () => { const x = Buffer.concat(parts).toString('latin1'); if (x) got.push(x); }); s.on('error', () => {}); });
+  return new Promise((r) => srv.listen(0, '127.0.0.1', () => { apps.push({ close: () => new Promise((c) => srv.close(c)) }); r({ port: srv.address().port, got }); }));
+}
+const until = async (fn, ms = 3000) => { const t0 = Date.now(); while (!fn()) { if (Date.now() - t0 > ms) return false; await new Promise((r) => setTimeout(r, 20)); } return true; };
+async function deadPort() { const s = net.createServer(); await new Promise((r) => s.listen(0, '127.0.0.1', r)); const p = s.address().port; await new Promise((r) => s.close(r)); return p; }
+
+test('printers.json: simple format still works, routed format is checked', () => {
+  const simple = normalize({ kitchen: { host: '10.0.0.5' }, bar: { host: '10.0.0.6', port: 9101 } });
+  assert.deepEqual(targets(simple, 'kitchen'), ['kitchen']);
+  assert.equal(simple.printers.bar.port, 9101);
+  const routed = normalize({ printers: { 'bar-1': { host: '10.0.0.7' }, 'bar-2': { host: '10.0.0.8' } }, routes: { bar: ['bar-1'], kitchen: ['nope'] }, zones: { b: { bar: ['bar-2'] } } });
+  assert.deepEqual(targets(routed, 'bar', 'a'), ['bar-1']);
+  assert.deepEqual(targets(routed, 'bar', 'b'), ['bar-2']);
+  assert.ok(routed.problems.some((p) => /unknown printer "nope"/.test(p)));
+  assert.ok(checkPrinters(routed, baseConfig).some((p) => /No printer for station/.test(p)));
+  assert.ok(normalize({ printers: { x: { host: 'bad host!' } } }).problems.length);
+});
+
+test('five printers: food, drinks, terrace bar, front-of-house copy, pickup slip and a backup printer', async () => {
+  const [k1, k2, b1, b2, foh] = await Promise.all([fakePrinter(), fakePrinter(), fakePrinter(), fakePrinter(), fakePrinter()]);
+  const dir = tmp();
+  const P = (pr, name) => ({ name, host: '127.0.0.1', port: pr.port });
+  const cfgPrinters = { printers: { 'kitchen-1': P(k1, 'Keuken'), 'kitchen-2': P(k2, 'Sushi'), 'bar-1': P(b1, 'Bar binnen'), 'bar-2': P(b2, 'Bar terras'), foh: P(foh, 'Pass') },
+    routes: { kitchen: ['kitchen-1'], dessert: ['kitchen-1'], sushi: ['kitchen-2'], bar: ['bar-1'], receipt: ['foh'], order: ['foh'], pickup: ['foh'] },
+    zones: { b: { bar: ['bar-2'] } }, backup: { 'kitchen-1': 'kitchen-2' }, pickupChecklist: ['Stokjes en soja'] };
+  fs.writeFileSync(path.join(dir, 'printers.json'), JSON.stringify(cfgPrinters));
+  const K = 'restaurant-key-p1';
+  const { call } = await start({ dataDir: dir, singleKey: K });
+  const post = (events) => call('/api/events', { key: K, method: 'POST', body: { events } });
+  const L = (id, lineId) => C.buildLine(baseConfig, baseConfig.menu.items.find((i) => i.id === id), { lineId });
+
+  // Table 1 (indoor): miso to the kitchen, nigiri to the sushi counter, cola to bar 1, a copy at the pass.
+  await post([ev('order.open', { orderId: 'PR1', tableId: 1 }), ev('lines.add', { orderId: 'PR1', lines: [L('miso', 'p1'), L('salmon-nigiri', 'p2'), L('cola', 'p3')] }), ev('order.send', { orderId: 'PR1' })]);
+  assert.ok(await until(() => k1.got.length && k2.got.length && b1.got.length && foh.got.length));
+  assert.match(k1.got[0], /T1/); assert.match(k1.got[0], /1x Miso/i);
+  assert.match(k2.got[0], /Salmon/i); assert.doesNotMatch(k2.got[0], /Miso/i);
+  assert.match(b1.got[0], /DRANKEN/); assert.match(b1.got[0], /Cola/i);
+  assert.match(foh.got[0], /BESTELLING/); assert.match(foh.got[0], /Miso/i); assert.match(foh.got[0], /Cola/i);
+  assert.equal(b2.got.length, 0);
+
+  // Table 9 is on the terrace (zone b): drinks print at bar 2.
+  await post([ev('order.open', { orderId: 'PR2', tableId: 9 }), ev('lines.add', { orderId: 'PR2', lines: [L('asahi', 'p4')] }), ev('order.send', { orderId: 'PR2' })]);
+  assert.ok(await until(() => b2.got.length === 1));
+  assert.match(b2.got[0], /Asahi/i); assert.equal(b1.got.length, 1);
+
+  // Takeaway: pickup slip with the checklist at the pass.
+  await post([ev('order.open', { orderId: 'PR3', tableId: null, orderType: 'takeaway', name: 'Lotte' }), ev('lines.add', { orderId: 'PR3', lines: [L('karaage', 'p5')] }), ev('order.send', { orderId: 'PR3' })]);
+  assert.ok(await until(() => foh.got.some((x) => /Stokjes en soja/.test(x))));
+  assert.match(foh.got.find((x) => /Stokjes/.test(x)), /Lotte/);
+
+  // Status: all five answer.
+  const st = (await call('/api/printers', { key: K })).body;
+  assert.equal(st.printers.length, 5); assert.ok(st.printers.every((p) => p.ok));
+  assert.deepEqual(st.printers.find((p) => p.id === 'bar-2').routes, ['bar@b']);
+
+  // Test print on one printer by id, and a reprint of a ticket.
+  const before = b1.got.length;
+  assert.equal((await call('/api/print-test', { key: K, method: 'POST', body: { target: 'bar-1' } })).body.ok, true);
+  assert.ok(await until(() => b1.got.length === before + 1)); assert.match(b1.got.at(-1), /Testprint/);
+  const tk = Object.values((await call('/api/state', { key: K })).body.state.tickets).find((x) => x.orderId === 'PR1' && x.station === 'kitchen');
+  await call('/api/print-ticket', { key: K, method: 'POST', body: { ticketId: tk.id } });
+  assert.ok(await until(() => k1.got.some((x) => /HERDRUK/.test(x))));
+
+  // Kitchen 1 goes down: its tickets come out at kitchen 2, marked for kitchen 1.
+  cfgPrinters.printers['kitchen-1'].port = await deadPort();
+  fs.writeFileSync(path.join(dir, 'printers.json'), JSON.stringify(cfgPrinters));
+  await post([ev('order.open', { orderId: 'PR4', tableId: 2 }), ev('lines.add', { orderId: 'PR4', lines: [L('karaage', 'p6')] }), ev('order.send', { orderId: 'PR4' })]);
+  assert.ok(await until(() => k2.got.some((x) => /VOOR Keuken/.test(x))));
+  const down = (await call('/api/printers', { key: K })).body.printers.find((p) => p.id === 'kitchen-1');
+  assert.equal(down.ok, false); assert.match(down.error, /refused/);
+});

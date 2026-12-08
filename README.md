@@ -39,7 +39,8 @@ Single-file web demo: `python3 demo/build.py` writes `demo/tableflow-demo.html` 
   - Timers turn orange and then red.
   - Bump and recall, and a beep on new tickets.
   - A device can be set as a dedicated kitchen screen.
-- **Printing:** kitchen tickets per station and customer receipts on 80 mm ESC/POS network printers. Set the addresses in `data/printers.json`. Without a printer, tickets go to `data/print-log.txt`.
+- **Printing (v0.7):** food and drink tickets per station, a front-of-house copy of each order, pickup slips for takeaway and website orders, and customer receipts, on 80 mm ESC/POS network printers. Routes per station and per zone, a backup printer per printer, a printer check in Settings and a Print button on each kitchen ticket. Set it up in `data/printers.json` (`docs/printers.md`). Without a printer, tickets go to `data/print-log.txt`.
+- **Stock list import (v0.7):** Stock tab, Import list: a JSON or CSV (;) file with id, name, unit, supplier, min.
 - **Payments:**
   - Full bill, split equally, split by item, split by seat.
   - Card, cash (with change), QR.
@@ -84,9 +85,13 @@ prototype/         the original v0.1 click-through demo (kept for reference)
 ```
 
 ## printers.json example
+Five printers (two kitchen, two bar, one front of house), a terrace bar and backups. Full guide: `docs/printers.md`.
 ```json
-{ "kitchen": { "host": "192.168.1.50", "port": 9100 },
-  "sushi":   { "host": "192.168.1.51" },
-  "bar":     { "host": "192.168.1.52" },
-  "receipt": { "host": "192.168.1.53" } }
+{ "printers": { "kitchen-1": { "name": "Keuken", "host": "192.168.1.61" }, "kitchen-2": { "name": "Sushitoog", "host": "192.168.1.62" },
+                "bar-1": { "name": "Bar", "host": "192.168.1.63" }, "bar-2": { "name": "Bar terras", "host": "192.168.1.64" },
+                "foh": { "name": "Kassa", "host": "192.168.1.65" } },
+  "routes": { "kitchen": ["kitchen-1"], "sushi": ["kitchen-2"], "bar": ["bar-1"], "receipt": ["foh"], "order": ["foh"], "pickup": ["foh"] },
+  "zones": { "b": { "bar": ["bar-2"] } },
+  "backup": { "kitchen-1": "kitchen-2", "kitchen-2": "kitchen-1", "bar-1": "bar-2", "bar-2": "bar-1" } }
 ```
+The simple format `{ "kitchen": { "host": "192.168.1.50" } }` still works.
