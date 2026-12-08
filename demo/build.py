@@ -18,6 +18,11 @@ store = as_namespace(read('store.js'), '__store')
 appjs = re.sub(r'^import .*$', '', read('app.js'), flags=re.M)
 appjs = appjs.replace("if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});", '')
 seed = (root / 'demo' / 'seed.js').read_text(encoding='utf-8')
+# Optional: a restaurant's own stock list (kept out of the repo), e.g. TF_DEMO_STOCK=.../nani-stock.json
+import os
+stock_file = os.environ.get('TF_DEMO_STOCK')
+if stock_file:
+    seed = 'globalThis.TF_STOCK = ' + json.dumps(json.loads(pathlib.Path(stock_file).read_text(encoding='utf-8')), ensure_ascii=False) + ';\n' + seed
 config = json.loads(read('data/config.json'))
 config['location']['name'] = 'Demo Izakaya'
 # The demo runs on NANI's real public menu (190 dishes and drinks, with their choices).
