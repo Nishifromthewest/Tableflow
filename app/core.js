@@ -818,7 +818,8 @@ H['stock.item'] = (s, e) => {
   if (!qtyOk(min)) throw new Error('Minimum must be 0 or more');
   const unit = String(x.unit ?? cur?.unit ?? '').slice(0, 12);
   const supplier = String(x.supplier ?? cur?.supplier ?? '').slice(0, 60);
-  s.stock[x.id] = { id: x.id, name: name.trim(), unit, supplier, min, qty: cur?.qty ?? null, countedAt: cur?.countedAt ?? null, countedBy: cur?.countedBy ?? null, hidden: x.hidden ?? cur?.hidden ?? false };
+  const group = String(x.group ?? cur?.group ?? '').slice(0, 30); // where it is kept or counted (Vis, Drank...), for the count list
+  s.stock[x.id] = { id: x.id, name: name.trim(), unit, supplier, group, min, qty: cur?.qty ?? null, countedAt: cur?.countedAt ?? null, countedBy: cur?.countedBy ?? null, hidden: x.hidden ?? cur?.hidden ?? false };
 };
 H['stock.count'] = (s, e) => {
   const it = s.stock?.[e.itemId];

@@ -232,10 +232,10 @@ if (!PILOT) {
     await pos.waitForTimeout(150);
     if (await pos.$('#modal-card [data-k="9"]')) await pin(pos, '9999');
     const fc = await chooser;
-    await fc.setFiles({ name: 'stock.csv', mimeType: 'text/csv', buffer: Buffer.from('id;name;unit;supplier;min\nsushirijst;Sushirijst 20 kg;zak;BS Import;2\n;Nori;pak;Sligro;4\n') });
+    await fc.setFiles({ name: 'stock.csv', mimeType: 'text/csv', buffer: Buffer.from('id;name;unit;supplier;min;group\nsushirijst;Sushirijst 20 kg;zak;BS Import;2;Droog\n;Nori;pak;Sligro;4;Droog\n') });
     await pos.waitForFunction(() => document.querySelector('#modal-card')?.textContent.includes('2 products: 2 new'));
     await act(pos, 'stock-import-go');
-    await pos.waitForFunction(() => document.body.textContent.includes('Sushirijst 20 kg') && document.body.textContent.includes('Nori'));
+    await pos.waitForFunction(() => document.body.textContent.includes('Sushirijst 20 kg') && document.body.textContent.includes('Nori') && [...document.querySelectorAll('.h-label')].some((x) => x.textContent === 'Droog'));
   });
   await step('settings: printer check lists the printers (none set yet) and tests a route', async () => {
     await act(pos, 'tab', '[data-tab="settings"]');

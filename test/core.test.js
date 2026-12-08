@@ -593,4 +593,7 @@ test('stock: manager keeps the list, anyone counts, the report groups low and ou
   s = run([ev('day.close', { staff: 'sam' })], s);
   assert.equal(Object.keys(s.stock).length, 3);
   assert.equal(C.sessionNeeded(config, s, { type: 'stock.item' }), 'manager');
+  // a group (where it is counted) is kept, and an edit without it leaves it as it was
+  s = run([ev('stock.item', { staff: 'sam', item: { id: 'zalm', group: 'Vis' } }), ev('stock.item', { staff: 'sam', item: { id: 'zalm', min: 4 } })], s);
+  assert.equal(s.stock.zalm.group, 'Vis'); assert.equal(s.stock.zalm.min, 4); assert.equal(s.stock.nori.group, '');
 });
