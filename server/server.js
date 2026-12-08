@@ -24,10 +24,10 @@ let app;
 try {
   app = createApp({ dataDir: DATA, singleKey: process.env.TF_KEY || '', allowOpen: process.env.TF_ALLOW_OPEN === '1', backupDir: process.env.TF_BACKUP_DIR || '' });
 } catch (err) {
-  console.error('TableFlow cannot start:', err.message);
+  console.error('Noren OS cannot start:', err.message);
   process.exit(1);
 }
 for (const t of app.reg.tenants.values()) console.log(`Loaded ${t.id}: event ${t.seq}, business day ${t.state.day.no}`);
 process.on('SIGINT', () => { app.saveAll(); process.exit(0); });
 process.on('SIGTERM', () => { app.saveAll(); process.exit(0); });
-app.server.listen(PORT, () => console.log(`TableFlow ${C.VERSION} on http://localhost:${PORT}  (${app.reg.mode}, data: ${DATA})`));
+app.server.listen(PORT, () => console.log(`Noren OS ${C.VERSION} on http://localhost:${PORT}  (${app.reg.mode}, data: ${DATA})`));

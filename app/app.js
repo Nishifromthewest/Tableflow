@@ -123,7 +123,7 @@ function renderLock() {
   const el = $('lock');
   if (ui.user || ui.kdsMode) { el.classList.remove('open'); return; }
   el.classList.add('open');
-  el.innerHTML = `<div class="logo" style="font-size:22px;display:block">tableflow <em>OS</em></div>
+  el.innerHTML = `<div class="logo" style="font-size:22px;display:block">noren <em>OS</em></div>
     <div class="muted">${esc(cfg().location.name)} · device ${esc(device)}</div>
     <div class="pin-dots">${Array.from({ length: Math.max(...pinLengths()) }, (_, i) => `<i class="${lockPin.length > i ? 'f' : ''}"></i>`).join('')}</div>
     <div class="pinpad">${[1, 2, 3, 4, 5, 6, 7, 8, 9, 'C', 0, '⌫'].map((k) => `<button data-act="lpin" data-k="${k}">${k}</button>`).join('')}</div>
@@ -518,7 +518,7 @@ function renderDashboard() {
     ${alerts.length ? `<div class="warn" style="margin-bottom:12px">${alerts.map(esc).join(' · ')}</div>` : ''}
     <div class="h-label">Today, live</div>
     <div class="kpis">
-      ${d.pilot ? kpi('Sales', 'Main till', 'TableFlow takes no money in the pilot') : kpi('Sales incl. VAT', eur(d.report.gross), `${d.report.receipts} receipt(s) · tips ${eur(d.report.tips)}`)}
+      ${d.pilot ? kpi('Sales', 'Main till', 'Noren OS takes no money in the pilot') : kpi('Sales incl. VAT', eur(d.report.gross), `${d.report.receipts} receipt(s) · tips ${eur(d.report.tips)}`)}
       ${kpi('Orders', d.today.orders, `${d.open.orders} open now`)}
       ${kpi('Guests', d.today.covers, d.pilot || !d.today.covers ? '' : `${eur(d.report.avgPerCover)} per guest`)}
       ${kpi('Online orders', d.today.online, d.open.online ? `${d.open.online} still open` : '')}
@@ -545,7 +545,7 @@ function renderDashboard() {
       <div class="opts">${[['all', 'All'], ['money', 'Money'], ['order', 'Orders'], ['kitchen', 'Kitchen'], ['online', 'Online'], ['stock', 'Stock'], ['staff', 'Staff'], ['menu', 'Menu']].map(([kk, l]) => `<button class="opt ${(ui.actKind || 'all') === kk ? 'on' : ''}" data-act="act-kind" data-k="${kk}">${l}</button>`).join('')}
       <button class="btn sm" data-act="activity">${ui.activity ? 'Refresh' : 'Show'}</button></div></div>
       ${ui.activity ? `<table class="t">${ui.activity.filter((x) => (ui.actKind || 'all') === 'all' || x.kind === ui.actKind).slice(0, 150).map((x) => `<tr><td class="mono dim" style="white-space:nowrap">${hm(x.at)}</td><td><b>${esc(x.who)}</b> ${esc(x.text)}${x.refused ? ' <span style="color:var(--red)">· refused</span>' : ''}</td><td class="n dim">${esc(x.device)}</td></tr>`).join('') || '<tr><td class="dim">Nothing here yet</td></tr>'}</table>`
-        : `<div class="dim" style="font-size:13px">${store.mode === 'server' ? 'Who did what and when: orders, payments, voids, kitchen, menu changes.' : 'The activity log needs the TableFlow server.'}</div>`}</div>
+        : `<div class="dim" style="font-size:13px">${store.mode === 'server' ? 'Who did what and when: orders, payments, voids, kitchen, menu changes.' : 'The activity log needs the Noren OS server.'}</div>`}</div>
   </div>`;
 }
 
@@ -646,7 +646,7 @@ function startRefund(no) {
 function exportPeriod(p) {
   const rows = [['z', 'closed', 'gross', 'orders', 'covers']];
   for (const d of C.mergeReports(periodZs(p)).perDay) rows.push([d.zNo, d.closedAt, (d.gross / 100).toFixed(2), d.orders, d.covers]);
-  download(`tableflow-${p}-days.csv`, rows.map((r) => r.map((x) => `"${String(x).replace(/"/g, '""')}"`).join(';')).join('\n'));
+  download(`noren-${p}-days.csv`, rows.map((r) => r.map((x) => `"${String(x).replace(/"/g, '""')}"`).join(';')).join('\n'));
 }
 function reportText(rep, title) {
   const L = [cfg().location.name, title, `Dag ${rep.day}${rep.closedAt ? ' gesloten ' + new Date(rep.closedAt).toLocaleString('nl-BE') : ''}`, '-'.repeat(40)];
@@ -661,7 +661,7 @@ function exportCsv() {
   const s = S(); const rows = [['receipt', 'time', 'table', 'staff', 'method', 'amount', 'tip', 'vat_rate', 'net', 'vat', 'gross', 'hash']];
   for (const r of s.receipts) for (const b of r.byRate) rows.push([r.no, r.at, r.table ?? 'takeaway', staffName(r.staff), r.method, (r.amount / 100).toFixed(2), ((r.tip || 0) / 100).toFixed(2), b.rate, (b.net / 100).toFixed(2), (b.vat / 100).toFixed(2), (b.gross / 100).toFixed(2), r.hash]);
   const csv = rows.map((r) => r.map((x) => `"${String(x).replace(/"/g, '""')}"`).join(';')).join('\n');
-  download(`tableflow-day${s.day.no}-receipts.csv`, csv);
+  download(`noren-day${s.day.no}-receipts.csv`, csv);
 }
 
 // ---------- STAFF & CASH ----------
@@ -692,7 +692,7 @@ function renderSettings() {
       <label class="row"><input type="checkbox" style="width:auto" data-act="kds-mode" ${ui.kdsMode ? 'checked' : ''}> <span>Use this device as a kitchen screen (no login, kitchen only)</span></label>
       <div class="muted" style="font-size:12px">Stations shown on the kitchen screen are picked on the Kitchen tab.</div></div></div>
     <div class="card"><div class="h-label">Sync</div>
-      <div class="muted">${store.mode === 'server' ? `Connected to the TableFlow server · ${store.online ? 'online' : 'offline'} · ${store.outbox.length} waiting · event ${store.base.seq}` : 'This device works on its own (no server). Data stays on this tablet.'}</div>
+      <div class="muted">${store.mode === 'server' ? `Connected to the Noren OS server · ${store.online ? 'online' : 'offline'} · ${store.outbox.length} waiting · event ${store.base.seq}` : 'This device works on its own (no server). Data stays on this tablet.'}</div>
       <div class="row wrap" style="margin-top:10px">${store.mode === 'server' ? '<button class="btn sm" data-act="mode-local">Work without server</button>' : '<button class="btn sm" data-act="mode-server">Look for server</button>'}
       <button class="btn sm" data-act="set-key">Server key</button>
       ${store.mode === 'server' ? (LS.get('deviceLinked', false) ? '<span class="dim" style="font-size:12px">Linked with its own key</span>' : '<button class="btn sm primary" data-act="link-device">Link this tablet (manager)</button>') + '<button class="btn sm" data-act="list-devices">Linked tablets</button>' : ''}</div></div></div>
@@ -701,8 +701,8 @@ function renderSettings() {
     <div class="grid2"><div class="card"><div class="h-label">Printers</div><div class="muted" style="font-size:13px">Set printer addresses on the server in data/printers.json. Test each one here.</div>
       <div class="opts" style="margin-top:10px">${[...Object.keys(c.stations), 'receipt'].map((k) => `<button class="opt" data-act="print-test" data-t="${k}">${esc(c.stations[k] || 'Receipt')}</button>`).join('')}</div></div>
     <div class="card"><div class="h-label">Data</div><div class="row wrap"><button class="btn sm" data-act="export-all">Export everything (JSON)</button><button class="btn sm red" data-act="reset-device">Reset this device</button></div>
-      <div class="dim" style="font-size:12px;margin-top:8px">TableFlow ${C.VERSION} · ${esc(c.location.name)} · fiscal mode: ${esc(c.fiscalMode)}</div></div></div>
-    ${pilot() ? `<div class="card"><div class="h-label">Kitchen-screen pilot</div><div class="pilot">Payments, cash drawers, hours and Z-reports stay on the main (certified) till. TableFlow only runs the floor and the kitchen screens.</div>
+      <div class="dim" style="font-size:12px;margin-top:8px">Noren OS ${C.VERSION} · ${esc(c.location.name)} · fiscal mode: ${esc(c.fiscalMode)}</div></div></div>
+    ${pilot() ? `<div class="card"><div class="h-label">Kitchen-screen pilot</div><div class="pilot">Payments, cash drawers, hours and Z-reports stay on the main (certified) till. Noren OS only runs the floor and the kitchen screens.</div>
       <button class="btn red" style="margin-top:10px" data-act="end-service">End service (clear the kitchen screens)</button></div>` : ''}
     ${errs.length ? `<div class="card"><div class="h-label">Last rejected actions</div>${errs.map((e) => `<div class="dim" style="font-size:12px">${esc(e.type)}: ${esc(e.msg)}</div>`).join('')}</div>` : ''}
     <div class="note">${esc(c.fiscalNote || '')}</div></div>`;
@@ -737,7 +737,7 @@ function menuImportPreview(menu, p, tok) {
       : ch.fields.hidden === true ? `Hide <b>${esc(itemById(ch.id)?.name || ch.id)}</b>`
       : `<b>${esc(itemById(ch.id)?.name || ch.id)}</b>: ${Object.entries(ch.fields).map(([k, v]) => k === 'price' ? `price ${eur(itemById(ch.id)?.price ?? 0)} → ${eur(v)}` : k === 'hidden' ? 'back on the menu' : esc(k)).join(', ')}`;
     return `<div class="modal-title">Import menu: check before saving</div>
-      <div class="modal-sub">${x.counts.add} new · ${x.counts.update} changed · ${x.counts.categories} new categories${x.counts.hide ? ` · ${x.counts.hide} hidden` : ''}${x.skipped.length ? ` · ${x.skipped.length} skipped` : ''}. Modifiers and kitchen settings in TableFlow stay as they are.</div>
+      <div class="modal-sub">${x.counts.add} new · ${x.counts.update} changed · ${x.counts.categories} new categories${x.counts.hide ? ` · ${x.counts.hide} hidden` : ''}${x.skipped.length ? ` · ${x.skipped.length} skipped` : ''}. Modifiers and kitchen settings in Noren OS stay as they are.</div>
       <div style="max-height:46vh;overflow:auto"><table class="t">${x.changes.map((ch) => `<tr><td>${row(ch)}</td></tr>`).join('') || '<tr><td class="dim">Nothing to change: the menus already match.</td></tr>'}
       ${x.skipped.map((k) => `<tr><td class="dim">Skipped ${esc(k.id ?? '?')}: ${esc(k.why)}</td></tr>`).join('')}</table></div>
       <label class="row" style="margin-top:10px"><input type="checkbox" style="width:auto" data-act="menu-import-hide" ${m.hide ? 'checked' : ''}> <span>Hide dishes that are not in this file</span></label>
@@ -746,7 +746,7 @@ function menuImportPreview(menu, p, tok) {
 }
 function integrationsModal({ integrations, pull }, tok) {
   openModal(() => `<div class="modal-title">Online connections</div><div class="modal-sub">A key can only hand in orders. Revoke it and it stops at once.</div>
-    ${pull ? `<div class="card"><b>Website (fetched by TableFlow)</b><div class="dim" style="font-size:12px">${pull.lastError ? `Problem: ${esc(pull.lastError)}` : pull.lastOkAt ? `Last checked ${hm(pull.lastOkAt)}` : 'Starting'}${pull.held.length ? ` · ${pull.held.length} order(s) waiting` : ''}</div></div>` : ''}
+    ${pull ? `<div class="card"><b>Website (fetched by Noren OS)</b><div class="dim" style="font-size:12px">${pull.lastError ? `Problem: ${esc(pull.lastError)}` : pull.lastOkAt ? `Last checked ${hm(pull.lastOkAt)}` : 'Starting'}${pull.held.length ? ` · ${pull.held.length} order(s) waiting` : ''}</div></div>` : ''}
     <table class="t">${integrations.map((x) => `<tr><td><b>${esc(x.name)}</b></td><td class="dim">${new Date(x.createdAt).toLocaleDateString('nl-BE')} · ${esc(staffName(x.by))}</td>
       <td class="n">${x.revokedAt ? '<span class="dim">revoked</span>' : `<button class="btn sm red" data-act="int-revoke" data-n="${esc(x.name)}">Revoke</button>`}</td></tr>`).join('') || '<tr><td class="dim">No keys yet</td></tr>'}</table>
     <div class="row" style="margin-top:14px"><button class="btn grow" data-act="modal-close">Close</button><button class="btn primary grow" data-act="int-create">+ New key</button></div>`, { tok }, true);
@@ -910,7 +910,7 @@ const A = {
       else toast('Wrong person', 'err');
     });
   },
-  'close-elsewhere': () => { const o = currentOrder(); if (!o) return; confirmBox('Bill paid on the main till?', 'The table is freed and the kitchen tickets are closed. TableFlow records no payment.', 'Yes, paid', () => { if (act('order.close', { orderId: o.id })) { ui.tableId = null; ui.orderId = null; } }); },
+  'close-elsewhere': () => { const o = currentOrder(); if (!o) return; confirmBox('Bill paid on the main till?', 'The table is freed and the kitchen tickets are closed. Noren OS records no payment.', 'Yes, paid', () => { if (act('order.close', { orderId: o.id })) { ui.tableId = null; ui.orderId = null; } }); },
   'end-service': () => requireManager('end the service', (mgr, tok) => confirmBox('End the service?', 'All tickets and finished orders are cleared. Open tables block this.', 'End service', () => { if (act('service.end', { approvedBy: mgr.id }, { approver: tok })) toast('Service ended', 'ok'); }, true)),
   'refund': (d) => startRefund(d.no),
   'show-receipt': (d) => { const r = S().receipts.find((x) => x.no === d.no); if (r) showReceipt(r, 0, false, true); },
@@ -948,7 +948,7 @@ const A = {
     promptBox('New connection', 'Name, for example "website" or "deliveroo"', { okLabel: 'Make key', onOk: async (name) => {
       try {
         const j = await store.managerCall('api/integrations/create', { name: name.trim() }, tok);
-        openModal(() => `<div class="modal-title">Key for ${esc(j.name)}</div><div class="modal-sub">Copy it into the other system now. It is shown only this once; TableFlow keeps only a fingerprint.</div>
+        openModal(() => `<div class="modal-title">Key for ${esc(j.name)}</div><div class="modal-sub">Copy it into the other system now. It is shown only this once; Noren OS keeps only a fingerprint.</div>
           <div class="card mono" style="word-break:break-all;user-select:all">${esc(j.integrationKey)}</div>
           <div class="row" style="margin-top:14px"><button class="btn grow" data-act="modal-close">Done</button></div>`, {});
       } catch (err) { toast(err.message, 'err'); }
@@ -991,7 +991,7 @@ const A = {
   'drawer-close': () => promptBox('Close cash drawer', 'Count the cash in the drawer and enter the total', { inputmode: 'decimal', okLabel: 'Close drawer', onOk: (v) => { if (act('drawer.close', { counted: C.toCents(v) })) { const d = S().drawerLog.at(-1); toast(d.variance === 0 ? 'Drawer is exact' : `Difference ${eur(d.variance)}`, d.variance === 0 ? 'ok' : 'err'); } } }),
   'dev-rename': () => { const v = $('dev-name').value.trim().toUpperCase().replace(/[^A-Z0-9]/g, ''); if (!v) return; if (S().chain[device]?.seq) return toast('This device already made receipts: keep its name', 'err'); if (LS.get('deviceLinked', false)) return toast('This tablet is linked under its name: keep it', 'err'); LS.set('device', v); location.reload(); },
   'kds-mode': (d, el) => { LS.set('kdsMode', el.checked); location.reload(); },
-  'mode-local': () => confirmBox('Work without the server?', 'Only do this if there is no TableFlow server. Waiting events stay on this device.', 'Switch', () => store.setMode('local'), true),
+  'mode-local': () => confirmBox('Work without the server?', 'Only do this if there is no Noren OS server. Waiting events stay on this device.', 'Switch', () => store.setMode('local'), true),
   'mode-server': () => store.setMode('auto'),
   'link-device': () => requireManager('link this tablet', async (mgr, tok) => {
     if (!tok) return toast('Linking needs the server: connect first', 'err');
@@ -1013,7 +1013,7 @@ const A = {
     if (store.mode !== 'server') return toast('Printing to printers needs the server', 'err');
     try { const r = await fetch('api/print-test', { method: 'POST', headers: store.headers(), body: JSON.stringify({ target: d.t }) }); const j = await r.json(); toast(j.configured ? 'Test sent' : 'No printer set for this: written to the print log', j.configured ? 'ok' : 'err'); } catch { toast('Server not reachable', 'err'); }
   },
-  'export-all': () => download(`tableflow-${device}-${new Date().toISOString().slice(0, 10)}.json`, { device, base: store.base, outbox: store.outbox, config: cfg() }),
+  'export-all': () => download(`noren-${device}-${new Date().toISOString().slice(0, 10)}.json`, { device, base: store.base, outbox: store.outbox, config: cfg() }),
   'reset-device': () => requireManager('reset this device', () => confirmBox('Reset this device?', store.outbox.length ? `${store.outbox.length} events are not sent yet and will be lost.` : 'Local data is removed. Server data stays.', 'Reset', () => store.resetDevice(), true)),
   'mod': (d) => toggleMod(d.path, d.g, d.o),
   'mqty': (d) => { modalState.note = $('mod-note')?.value ?? modalState.note; modalState.qty = Math.max(1, modalState.qty + Number(d.d)); renderModal(); },
@@ -1068,8 +1068,8 @@ window.addEventListener('tf-download', (ev) => {
 
 function keyScreen() {
   document.getElementById('lock').classList.add('open');
-  document.getElementById('lock').innerHTML = `<div class="logo" style="font-size:22px;display:block">tableflow <em>OS</em></div>
-    <div class="muted" style="max-width:420px;text-align:center">This tablet is not linked to the restaurant's TableFlow server yet. Enter the server key (ask the manager).</div>
+  document.getElementById('lock').innerHTML = `<div class="logo" style="font-size:22px;display:block">noren <em>OS</em></div>
+    <div class="muted" style="max-width:420px;text-align:center">This tablet is not linked to the restaurant's Noren OS server yet. Enter the server key (ask the manager).</div>
     <input id="key-in" type="password" autocomplete="off" style="max-width:320px">
     <button class="btn primary" id="key-ok">Link this tablet</button>`;
   document.getElementById('key-ok').onclick = () => { const v = document.getElementById('key-in').value.trim(); if (v) { store.setKey(v); location.reload(); } };

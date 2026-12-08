@@ -77,7 +77,7 @@ export function stockMail(config, state, nowIso) {
     lines.push('');
   }
   if (r.stale.length) lines.push(`Niet geteld in 3 dagen: ${r.stale.join(', ')}.`, '');
-  lines.push('Verstuurd door TableFlow.');
+  lines.push('Verstuurd door Noren OS.');
   return { subject: `Voorraad: ${r.out} op, ${r.low} bijna op`, text: lines.join('\n') };
 }
 
