@@ -226,6 +226,26 @@ if (!PILOT) {
     await shot(pos, 'stock');
     await act(pos, 'modal-close');
   });
+  await step('stock: manager imports a stock list file (CSV with ;)', async () => {
+    const chooser = pos.waitForEvent('filechooser');
+    await act(pos, 'stock-import');
+    await pos.waitForTimeout(150);
+    if (await pos.$('#modal-card [data-k="9"]')) await pin(pos, '9999');
+    const fc = await chooser;
+    await fc.setFiles({ name: 'stock.csv', mimeType: 'text/csv', buffer: Buffer.from('id;name;unit;supplier;min\nsushirijst;Sushirijst 20 kg;zak;BS Import;2\n;Nori;pak;Sligro;4\n') });
+    await pos.waitForFunction(() => document.querySelector('#modal-card')?.textContent.includes('2 products: 2 new'));
+    await act(pos, 'stock-import-go');
+    await pos.waitForFunction(() => document.body.textContent.includes('Sushirijst 20 kg') && document.body.textContent.includes('Nori'));
+  });
+  await step('settings: printer check lists the printers (none set yet) and tests a route', async () => {
+    await act(pos, 'tab', '[data-tab="settings"]');
+    await act(pos, 'printers');
+    await pos.waitForFunction(() => document.querySelector('#modal-card')?.textContent.includes('No printers in printers.json yet'));
+    await shot(pos, 'printers');
+    await act(pos, 'modal-close');
+    await pos.click('[data-act="print-test"][data-t="order"]');
+    await pos.waitForFunction(() => document.body.textContent.includes('written to the print log'));
+  });
 } else {
   await step('pilot: no Reports or Staff tab, no Pay button', async () => {
     const t = await pos.textContent('#nav');

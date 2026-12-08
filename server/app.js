@@ -13,7 +13,8 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import * as C from '../app/core.js';
-import { Ticket, kitchenTicket, receiptTicket, send } from './escpos.js';
+import { Ticket, kitchenTicket, orderTicket, pickupTicket, receiptTicket, send } from './escpos.js';
+import { normalize, targets, check as checkPrinters, probe } from './printers.js';
 import { backup } from './backup.js';
 import { readPullConfig, startOnlinePull } from './online.js';
 import { readMailConfig, startStockMail, stockMail } from './mail.js';
@@ -197,30 +198,55 @@ export function openTenant({ id, dir, configFile, log = console, onDayClosed = n
     for (const res of t.clients) res.write(msg);
   };
 
-  const printers = () => readJson(path.join(dir, 'printers.json'), {});
-  t.print = async (target, ticket) => {
-    const p = printers()[target];
-    if (!p?.host) {
-      fs.appendFileSync(PRINT_LOG, `\n===== ${target} ${new Date().toISOString()} (no printer set: printers.json) =====\n${ticket.toText()}\n`);
+  // Printing: printers.json says which printer prints what (server/printers.js). Each ticket is made
+  // by a function, so a backup printer can print it with a "for printer X" line on top.
+  t.printers = () => normalize(readJson(path.join(dir, 'printers.json'), {}));
+  const printLog = (head, ticket) => fs.appendFileSync(PRINT_LOG, `\n===== ${head} ${new Date().toISOString()} =====\n${ticket.toText()}\n`);
+  t.printTo = async (pc, id, make) => {
+    const p = pc.printers[id];
+    try { await send(p, make({}).buffer()); return { id, ok: true }; } catch (err) {
+      const b = pc.printers[pc.backup[id]];
+      if (b) {
+        try {
+          await send(b, make({ forPrinter: p.name }).buffer());
+          t.broadcast([{ id: 'sys-' + Date.now(), type: 'sys.printError', target: p.name, msg: `${err.message}. Printed on ${b.name} instead`, at: new Date().toISOString() }]);
+          return { id, ok: true, backup: b.id };
+        } catch { /* backup down too: fall through */ }
+      }
+      printLog(`FAILED ${id} (${p.host}): ${err.message}`, make({}));
+      t.broadcast([{ id: 'sys-' + Date.now(), type: 'sys.printError', target: p.name, msg: err.message, at: new Date().toISOString() }]);
+      return { id, ok: false, error: err.message };
+    }
+  };
+  // kind: a station id, 'receipt', 'order' or 'pickup'. Returns false when no printer is set for it.
+  t.print = async (kind, make, zone = null) => {
+    const pc = t.printers();
+    const ids = targets(pc, kind, zone);
+    if (!ids.length) {
+      if (kind !== 'order' && kind !== 'pickup') printLog(`${kind} (no printer set: printers.json)`, make({}));
       return false;
     }
-    try { await send(p, ticket.buffer()); } catch (err) {
-      fs.appendFileSync(PRINT_LOG, `\n===== FAILED ${target} ${err.message} =====\n${ticket.toText()}\n`);
-      t.broadcast([{ id: 'sys-' + Date.now(), type: 'sys.printError', target, msg: err.message, at: new Date().toISOString() }]);
-    }
+    await Promise.all(ids.map((pid) => t.printTo(pc, pid, make)));
     return true;
   };
 
   async function sideEffects(before, after, e) {
+    const cfg = t.config;
     if (e.type === 'order.send' || e.type === 'order.fire' || e.type === 'online.order') {
-      for (const k of Object.values(after.tickets)) {
-        const old = before.tickets[k.id];
-        const nowLive = !k.held && k.orderId === e.orderId;
-        if (nowLive && (!old || old.held)) await t.print(k.station, kitchenTicket(config, k));
-      }
+      const fresh = Object.values(after.tickets).filter((k) => k.orderId === e.orderId && !k.held && (!before.tickets[k.id] || before.tickets[k.id].held));
+      if (!fresh.length) return;
+      const order = after.orders[e.orderId];
+      const zone = (cfg.tables || []).find((x) => x.id === order?.tableId)?.zone ?? null;
+      const checklist = t.printers().checklist;
+      await Promise.all([
+        ...fresh.map((k) => t.print(k.station, (o) => kitchenTicket(cfg, k, o), zone)),
+        e.type === 'order.fire' ? null : t.print('order', (o) => orderTicket(cfg, Object.values(after.tickets).filter((k) => k.orderId === e.orderId && (!before.tickets[k.id])), o), zone),
+        order && (order.online || order.type === 'takeaway') && e.type !== 'order.fire' && !Object.values(before.tickets).some((k) => k.orderId === e.orderId)
+          ? t.print('pickup', (o) => pickupTicket(cfg, order, Object.values(after.tickets).filter((k) => k.orderId === e.orderId), { ...o, checklist }), zone) : null,
+      ]);
     }
     if ((e.type === 'payment.add' || e.type === 'payment.refund') && e.print && after.receipts.length > before.receipts.length) {
-      await t.print('receipt', receiptTicket(config, after.receipts.at(-1)));
+      await t.print('receipt', () => receiptTicket(cfg, after.receipts.at(-1)));
     }
   }
 
@@ -508,10 +534,31 @@ export function createApp({ dataDir, appDir = path.join(ROOT, 'app'), singleKey 
           req.on('close', () => { t.clients.delete(res); clearInterval(ping); });
           return;
         }
+        if (url.pathname === '/api/printers' && req.method === 'GET') {
+          // Status for Settings: every printer, whether it answers, what prints there, and setup problems.
+          const pc = t.printers();
+          const routesOf = (id) => [...Object.entries(pc.routes).filter(([, v]) => v.includes(id)).map(([k]) => k),
+            ...Object.entries(pc.zones).flatMap(([z, r]) => Object.entries(r).filter(([, v]) => v.includes(id)).map(([k]) => `${k}@${z}`))];
+          const list = await Promise.all(Object.values(pc.printers).map(async (p) => ({ ...p, routes: routesOf(p.id), backup: pc.backup[p.id] || null, ...(url.searchParams.get('probe') === '0' ? {} : await probe(p)) })));
+          return json(res, 200, { printers: list, routes: pc.routes, zones: pc.zones, problems: checkPrinters(pc, t.config) });
+        }
         if (url.pathname === '/api/print-test' && req.method === 'POST') {
+          // target: a printer id (prints on that printer) or a route (station, receipt, order, pickup).
           const { target } = await readBody(req);
-          if (target !== 'receipt' && !t.config.stations?.[target]) return json(res, 400, { error: 'Unknown printer' });
-          const configured = await t.print(target, new Ticket().center().big().text('Noren OS').big(false).text(`Test print: ${target}`).text(new Date().toLocaleString('nl-BE')).cut());
+          const pc = t.printers();
+          const test = (label) => () => new Ticket().center().big().text('Noren OS').big(false).text(`Testprint: ${label}`).text(new Date().toLocaleString('nl-BE', { timeZone: 'Europe/Brussels' })).text('Als je dit leest, werkt deze printer.').cut();
+          if (pc.printers[target]) { const r = await t.printTo(pc, target, test(pc.printers[target].name)); return json(res, 200, { ok: r.ok, configured: true, ...r }); }
+          if (!['receipt', 'order', 'pickup'].includes(target) && !t.config.stations?.[target]) return json(res, 400, { error: 'Unknown printer' });
+          const configured = await t.print(target, test(t.config.stations?.[target] || target));
+          return json(res, 200, { ok: true, configured });
+        }
+        if (url.pathname === '/api/print-ticket' && req.method === 'POST') {
+          // Reprint one kitchen ticket (paper jam, ticket lost).
+          const { ticketId } = await readBody(req, 1e4);
+          const k = t.state.tickets[ticketId];
+          if (!k) return json(res, 404, { error: 'Unknown ticket' });
+          const zone = (t.config.tables || []).find((x) => x.id === k.table)?.zone ?? null;
+          const configured = await t.print(k.station, (o) => kitchenTicket(t.config, k, { ...o, reprint: true }), zone);
           return json(res, 200, { ok: true, configured });
         }
         if (url.pathname === '/api/backup' && req.method === 'POST') {

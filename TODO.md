@@ -119,7 +119,11 @@ Last update: 5 Dec 2026 (v0.3.0, Satoshi, overnight sprint: see docs/platform-au
 - [x] Online orders from naniantwerp.be flow into TableFlow as takeaway tickets (v0.5, docs/online-orders.md; website side by Webdev Zelda)
 - [ ] On site: put `online.json` with the website's pull key in the data folder; test one order end to end
 - [ ] Import the website menu once the chef has checked the allergens
-- [ ] Hardware for the pilot (see the business plan): mini PC as server, 1 kitchen tablet, 1 kitchen printer
+- [x] Five printers (2 kitchen, 2 bar, front of house): routes, zone override, backup printer, printer check, reprint (v0.7, `docs/printers.md`)
+- [ ] On site: printers.json with NANI's five IP addresses; run the tests in `docs/printers.md` section 4
+- [ ] Decide what bar 2 prints at NANI (terrace drinks, or a copy of every drink ticket)
+- [x] Stock list from the purchase invoices (59 products, project folder `NANI_Stocklijst.xlsx` + `nani-stock.json`); chef sets the minimums
+- [ ] Hardware for the pilot (see the business plan): mini PC as server, 1 kitchen tablet
 - [x] Full NANI menu in the config (8 Dec 2026): 190 dishes and drinks from the printed menu, with the choices staff must ask (nigiri or sashimi, hosomaki or temaki, sake hot or cold, tonic, water, whisky, martini, grape, fried rice or noodles). Script `06_Operations_TableFlow_import/broaden_menu.mjs`
 - [ ] 16 drinks printed without a price sit hidden at € 0: Nish sets the prices, then show them in the menu editor
 - [ ] Website: let guests pick the same choices (nigiri or sashimi, etc.) and send them with the order; today the ticket says "choice missing, ask the guest"

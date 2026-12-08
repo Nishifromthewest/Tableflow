@@ -355,7 +355,7 @@ function renderKitchen() {
         <div style="text-align:right"><div class="tk-meta" style="color:${t.held ? 'var(--text3)' : m >= late ? 'var(--red)' : m >= warn ? 'var(--orange)' : 'var(--text2)'}" data-since="${t.firedAt || t.createdAt}">${t.held ? 'held' : m + ' min'}</div><span class="chip-st">${t.held ? 'wait' : t.status}</span></div></div>
         ${t.online ? `<div class="tk-online"><span class="pp">${t.online.fulfil === 'delivery' ? 'DELIVERY' : 'PICKUP'}</span>${t.online.readyAt ? ` ready <b class="mono">${hm(t.online.readyAt)}</b>` : ''}${t.online.note ? `<div class="nt">! ${esc(t.online.note)}</div>` : ''}${(t.online.warnings || []).map((w) => `<div class="nt">⚠ ${esc(w)}</div>`).join('')}</div>` : ''}
         <div class="tk-body">${t.lines.map((l) => `<div class="tk-line ${l.void ? 'void' : ''}"><b class="mono">${l.qty}×</b> ${esc(l.name)}${l.seat ? ` <span class="dim">· s${l.seat}</span>` : ''}${l.mods ? `<div class="md">${esc(l.mods)}</div>` : ''}${l.note ? `<div class="nt">! ${esc(l.note)}</div>` : ''}</div>`).join('')}</div>
-        <div class="tk-foot"><button class="bump" data-act="bump" data-id="${t.id}" ${t.held ? 'disabled' : ''}>${t.held ? 'Waiting for fire' : label[t.status]}</button></div></div>`;
+        <div class="tk-foot" style="display:flex;gap:6px"><button class="bump" style="flex:1" data-act="bump" data-id="${t.id}" ${t.held ? 'disabled' : ''}>${t.held ? 'Waiting for fire' : label[t.status]}</button>${store.mode === 'server' && !t.held ? `<button class="btn sm ghost" title="Print this ticket again" data-act="reprint" data-id="${t.id}">Print</button>` : ''}</div></div>`;
     }).join('')}</div>` : '<div class="empty">No open tickets</div>'}</div>`;
 }
 
@@ -558,7 +558,7 @@ function renderStock() {
   const badge = (x) => x.status === 'out' ? '<span class="st out">Out</span>' : x.status === 'low' ? '<span class="st low">Low</span>' : x.status === 'uncounted' ? '<span class="st">Not counted</span>' : '<span class="st ok">OK</span>';
   return `<div class="pane"><div class="row wrap" style="margin-bottom:12px"><div class="grow"><div style="font-size:18px;font-weight:600">Stock</div>
       <div class="muted">${r.out} out · ${r.low} low${r.stale.length ? ` · ${r.stale.length} not counted in 3 days` : ''}</div></div>
-      ${isManager() ? '<button class="btn sm" data-act="stock-mail">Daily mail</button><button class="btn sm primary" data-act="stock-new">+ Item</button>' : ''}</div>
+      ${isManager() ? '<button class="btn sm" data-act="stock-mail">Daily mail</button><button class="btn sm" data-act="stock-import">Import list</button><button class="btn sm primary" data-act="stock-new">+ Item</button>' : ''}</div>
     ${r.items.length ? Object.entries(groups).sort(([a], [b]) => a.localeCompare(b)).map(([sup, list]) => `<div class="card"><div class="h-label">${esc(sup)}</div><table class="t">
       ${list.map((x) => `<tr><td><b>${esc(x.name)}</b> ${badge(x)}<div class="dim" style="font-size:12px">minimum ${String(x.min).replace('.', ',')} ${esc(x.unit)}${x.countedAt ? ` · counted ${new Date(x.countedAt).toLocaleDateString('nl-BE')} ${hm(x.countedAt)} by ${esc(staffName(x.countedBy))}` : ''}</div></td>
         <td class="n mono" style="font-size:18px">${x.qty == null ? '—' : String(x.qty).replace('.', ',')} <span class="dim" style="font-size:12px">${esc(x.unit)}</span></td>
@@ -574,6 +574,25 @@ function stockItemForm(x, mgr, tok) {
     <label class="muted">Supplier</label><input id="si-sup" value="${esc(x?.supplier || '')}" maxlength="60">
     ${isNew ? '' : `<label class="row"><input type="checkbox" style="width:auto" id="si-hide" ${x.hidden ? 'checked' : ''}> <span>Not used any more (hide)</span></label>`}</div>
     <div class="row" style="margin-top:14px"><button class="btn grow" data-act="modal-close">Cancel</button><button class="btn primary grow" data-act="stock-save">Save</button></div>`, { id: x?.id || null, mgr, tok });
+}
+function parseStockFile(text) {
+  let rows;
+  const t = text.replace(/^\uFEFF/, '').trim();
+  if (t.startsWith('[') || t.startsWith('{')) { const j = JSON.parse(t); rows = Array.isArray(j) ? j : j.items; } else {
+    const lines = t.split(/\r?\n/).filter((l) => l.trim());
+    const head = lines.shift().split(';').map((h) => h.trim().toLowerCase());
+    rows = lines.map((l) => Object.fromEntries(l.split(';').map((v, i) => [head[i], v.trim()])));
+  }
+  if (!Array.isArray(rows) || !rows.length) throw new Error('No products in this file');
+  const taken = [];
+  return rows.slice(0, 500).map((r) => {
+    const name = String(r.name || r.naam || '').trim().slice(0, 60);
+    if (!name) throw new Error('Every product needs a name');
+    const id = r.id && /^[a-z0-9][a-z0-9-]{0,39}$/.test(r.id) ? r.id : C.slugId(name, taken).slice(0, 40);
+    taken.push(id);
+    const min = stockNum(r.min ?? r.minimum ?? 0);
+    return { id, name, unit: String(r.unit || r.eenheid || '').slice(0, 12), supplier: String(r.supplier || r.leverancier || '').slice(0, 60), min: min == null || min < 0 ? 0 : min };
+  });
 }
 const stockNum = (v) => { const n = Number(String(v).replace(',', '.').trim()); return String(v).trim() === '' || !Number.isFinite(n) ? null : n; };
 
@@ -698,8 +717,9 @@ function renderSettings() {
       ${store.mode === 'server' ? (LS.get('deviceLinked', false) ? '<span class="dim" style="font-size:12px">Linked with its own key</span>' : '<button class="btn sm primary" data-act="link-device">Link this tablet (manager)</button>') + '<button class="btn sm" data-act="list-devices">Linked tablets</button>' : ''}</div></div></div>
     ${isManager() ? `<div class="card"><div class="h-label">Menu</div><div class="muted" style="font-size:13px">Prices, names, allergens, hidden dishes and new dishes. Saved on the server and sent to every tablet.</div><div class="row wrap" style="margin-top:10px"><button class="btn primary" data-act="menu-editor">Edit the menu</button><button class="btn" data-act="menu-import">Import a menu file</button></div></div>
       <div class="card"><div class="h-label">Online orders</div><div class="muted" style="font-size:13px">Orders from the website or another platform go straight to the kitchen screen. Each connection gets its own key, shown once.</div><button class="btn" style="margin-top:10px" data-act="integrations">Connections</button></div>` : ''}
-    <div class="grid2"><div class="card"><div class="h-label">Printers</div><div class="muted" style="font-size:13px">Set printer addresses on the server in data/printers.json. Test each one here.</div>
-      <div class="opts" style="margin-top:10px">${[...Object.keys(c.stations), 'receipt'].map((k) => `<button class="opt" data-act="print-test" data-t="${k}">${esc(c.stations[k] || 'Receipt')}</button>`).join('')}</div></div>
+    <div class="grid2"><div class="card"><div class="h-label">Printers</div><div class="muted" style="font-size:13px">Printers and what prints where are set on the server in printers.json. Check them here, then test what each station prints.</div>
+      <button class="btn primary" style="margin-top:10px" data-act="printers">Check printers</button>
+      <div class="opts" style="margin-top:10px">${[...Object.keys(c.stations), 'receipt', 'order', 'pickup'].map((k) => `<button class="opt" data-act="print-test" data-t="${k}">${esc(c.stations[k] || { receipt: 'Receipt', order: 'Order copy', pickup: 'Pickup slip' }[k])}</button>`).join('')}</div></div>
     <div class="card"><div class="h-label">Data</div><div class="row wrap"><button class="btn sm" data-act="export-all">Export everything (JSON)</button><button class="btn sm red" data-act="reset-device">Reset this device</button></div>
       <div class="dim" style="font-size:12px;margin-top:8px">Noren OS ${C.VERSION} · ${esc(c.location.name)} · fiscal mode: ${esc(c.fiscalMode)}</div></div></div>
     ${pilot() ? `<div class="card"><div class="h-label">Kitchen-screen pilot</div><div class="pilot">Payments, cash drawers, hours and Z-reports stay on the main (certified) till. Noren OS only runs the floor and the kitchen screens.</div>
@@ -956,6 +976,25 @@ const A = {
   },
   'int-revoke': async (d) => { const tok = modalState?.tok; try { await store.managerCall('api/integrations/revoke', { name: d.n }, tok); toast(`${d.n} revoked`, 'ok'); closeModal(); } catch (err) { toast(err.message, 'err'); } },
   'stock-new': () => requireManager('add a stock item', (mgr, tok) => stockItemForm(null, mgr, tok)),
+  // A stock list file: JSON [{id, name, unit, supplier, min}] or CSV with ; and a header row with those names.
+  'stock-import': () => requireManager('import a stock list', (mgr, tok) => {
+    const inp = document.createElement('input'); inp.type = 'file'; inp.accept = '.json,.csv,application/json,text/csv';
+    inp.onchange = async () => {
+      let rows;
+      try { rows = parseStockFile(await inp.files[0].text()); } catch (err) { return toast(err.message, 'err'); }
+      const cur = S().stock || {};
+      const fresh = rows.filter((r) => !cur[r.id]).length;
+      openModal(() => `<div class="modal-title">Import stock list</div><div class="modal-sub">${rows.length} products: ${fresh} new, ${rows.length - fresh} update an existing one. Counts stay as they are.</div>
+        <div class="muted" style="max-height:240px;overflow:auto;font-size:13px">${rows.map((r) => `${esc(r.name)} <span class="dim">· ${esc(r.supplier)} · min ${r.min} ${esc(r.unit)}</span>`).join('<br>')}</div>
+        <div class="row" style="margin-top:14px"><button class="btn grow" data-act="modal-close">Cancel</button><button class="btn primary grow" data-act="stock-import-go">Import ${rows.length}</button></div>`, { rows, mgr, tok });
+    };
+    inp.click();
+  }),
+  'stock-import-go': () => {
+    const m = modalState; let ok = 0;
+    for (const r of m.rows) if (act('stock.item', { item: r, staff: m.mgr.id }, { staff: m.tok })) ok++;
+    closeModal(); toast(`${ok} of ${m.rows.length} imported`, ok === m.rows.length ? 'ok' : 'err');
+  },
   'stock-edit': (d) => requireManager('edit a stock item', (mgr, tok) => stockItemForm(S().stock[d.id], mgr, tok)),
   'stock-save': () => {
     const m = modalState; const name = $('si-name').value.trim(); const min = stockNum($('si-min').value);
@@ -1011,7 +1050,24 @@ const A = {
   'set-key': () => promptBox('Server key', 'Only needed if the server was started with TF_KEY', { value: store.key, onOk: (v) => { store.setKey(v.trim()); location.reload(); } }),
   'print-test': async (d) => {
     if (store.mode !== 'server') return toast('Printing to printers needs the server', 'err');
-    try { const r = await fetch('api/print-test', { method: 'POST', headers: store.headers(), body: JSON.stringify({ target: d.t }) }); const j = await r.json(); toast(j.configured ? 'Test sent' : 'No printer set for this: written to the print log', j.configured ? 'ok' : 'err'); } catch { toast('Server not reachable', 'err'); }
+    try { const r = await fetch('api/print-test', { method: 'POST', headers: store.headers(), body: JSON.stringify({ target: d.t }) }); const j = await r.json(); toast(j.ok === false ? `Printer did not answer: ${j.error}` : j.configured ? (j.backup ? `Printed on backup ${j.backup}` : 'Test sent') : 'No printer set for this: written to the print log', j.configured && j.ok !== false ? 'ok' : 'err'); } catch { toast('Server not reachable', 'err'); }
+  },
+  reprint: async (d) => {
+    try { const r = await fetch('api/print-ticket', { method: 'POST', headers: store.headers(), body: JSON.stringify({ ticketId: d.id }) }); const j = await r.json(); toast(j.configured ? 'Sent to the printer' : 'No printer for this station: written to the print log', j.configured ? 'ok' : 'err'); } catch { toast('Server not reachable', 'err'); }
+  },
+  printers: async () => {
+    if (store.mode !== 'server') return toast('Printers need the server', 'err');
+    let j;
+    try { j = await (await fetch('api/printers', { headers: store.headers() })).json(); } catch { return toast('Server not reachable', 'err'); }
+    const c = cfg();
+    const routeName = (r) => { const [k, z] = r.split('@'); return (c.stations[k] || { receipt: 'Receipts', order: 'Order copy', pickup: 'Pickup slips' }[k] || k) + (z ? ` (${c.zones?.[z] || z})` : ''); };
+    openModal(() => `<div class="modal-title">Printers</div><div class="modal-sub">${j.printers.length ? `${j.printers.filter((p) => p.ok).length} of ${j.printers.length} answer` : 'No printers in printers.json yet: tickets go to the print log on the server.'}</div>
+      <table class="t">${j.printers.map((p) => `<tr><td><b>${esc(p.name)}</b> ${p.ok ? '<span class="st ok">OK</span>' : '<span class="st out">Not answering</span>'}
+        <div class="dim" style="font-size:12px">${esc(p.id)} · ${esc(p.host)}:${p.port}${p.ok ? ` · ${p.ms} ms` : ` · ${esc(p.error || '')}`}</div>
+        <div class="dim" style="font-size:12px">Prints: ${p.routes.length ? esc(p.routes.map(routeName).join(', ')) : 'nothing'}${p.backup ? ` · backup: ${esc(p.backup)}` : ''}</div></td>
+        <td class="n"><button class="btn sm" data-act="print-test" data-t="${esc(p.id)}">Test</button></td></tr>`).join('')}</table>
+      ${j.problems.length ? `<div class="warn" style="margin-top:10px">${j.problems.map(esc).join('<br>')}</div>` : ''}
+      <div class="row" style="margin-top:14px"><button class="btn grow" data-act="modal-close">Close</button><button class="btn primary grow" data-act="printers">Check again</button></div>`, {});
   },
   'export-all': () => download(`noren-${device}-${new Date().toISOString().slice(0, 10)}.json`, { device, base: store.base, outbox: store.outbox, config: cfg() }),
   'reset-device': () => requireManager('reset this device', () => confirmBox('Reset this device?', store.outbox.length ? `${store.outbox.length} events are not sent yet and will be lost.` : 'Local data is removed. Server data stays.', 'Reset', () => store.resetDevice(), true)),
