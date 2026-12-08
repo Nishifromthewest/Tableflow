@@ -48,7 +48,15 @@ globalThis.TF_SEED = ({ store, C, uid, ctx }) => {
   // stock (v0.6)
   [['zalm', 'Salmon', 'kg', 'Fish supplier', 3, 1.5], ['tonijn', 'Tuna', 'kg', 'Fish supplier', 2, 2.8], ['nori', 'Nori', 'pack', 'Asian wholesaler', 4, 0],
     ['rijst', 'Sushi rice', 'bag', 'Asian wholesaler', 2, 6], ['asahi', 'Asahi', 'crate', 'Drinks', 2, 5], ['avocado', 'Avocado', 'piece', 'Greengrocer', 10, 7]]
+    .filter(() => !globalThis.TF_STOCK)
     .forEach(([id, name, unit, supplier, min, qty]) => { d('stock.item', { item: { id, name, unit, supplier, min }, at: T(300) }, 'sam'); d('stock.count', { itemId: id, qty, at: T(200) }, 'kitchen'); });
+  // A restaurant's own stock list, when the demo is built with one (TF_DEMO_STOCK=file python3 demo/build.py).
+  // Sample counts: twice the minimum, a few low or out so the list shows its colours.
+  const lowSample = { zalm: 2, 'nori-vol': 1, avocado: 0, asahi: 1 };
+  for (const x of globalThis.TF_STOCK || []) {
+    d('stock.item', { item: x, at: T(300) }, 'sam');
+    if (x.min > 0) d('stock.count', { itemId: x.id, qty: lowSample[x.id] ?? x.min * 2, at: T(200) }, 'kitchen');
+  }
   // sample week for the dashboard (demo only: in real use each closed day adds one line)
   const days = [[1, 2310, 61, 118, 9, 14.1], [2, 1980, 52, 96, 7, 15.3], [3, 0, 0, 0, 0, null], [4, 2640, 70, 131, 11, 16.8], [5, 3120, 83, 160, 14, 17.9], [6, 2875, 76, 149, 12, 16.2], [8, 2205, 58, 104, 8, 15.0], [9, 1850, 47, 90, 6, 14.4], [11, 2480, 64, 120, 10, 16.0], [12, 2990, 79, 150, 13, 18.4], [13, 2700, 71, 138, 9, 15.9]];
   store.base.state.serviceLog = days.filter((x) => x[1]).reverse().map(([ago, sales, orders, covers, online, avgMin]) => ({ at: T(ago * 1440), kind: 'day', openedAt: T(ago * 1440 + 360), orders, online, covers, sales: sales * 100, voids: 1, kitchen: { tickets: orders * 2, avgMin, late: Math.round(orders / 12) } }));
