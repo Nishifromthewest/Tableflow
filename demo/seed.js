@@ -21,29 +21,30 @@ globalThis.TF_SEED = ({ store, C, uid, ctx }) => {
   ['ana', 'marc', 'sam'].forEach((s, i) => d('clock.in', { staff: s, at: T(190 - i * 10) }, s));
   d('drawer.open', { float: 15000, at: T(185) }, 'sam');
 
-  // earlier tables, already paid (they feed the reports)
-  const a = order(1, 2, [L('katsu'), L('ramen', { sel: [{ g: 'noodle', o: 'hard' }, { g: 'ramenextra', o: 'egg' }] }), L('cola', { qty: 2 })], 170, 'ana');
+  // earlier tables, already paid (they feed the reports). Dishes are NANI's real menu.
+  const nigiri = { sel: [{ g: 'nigiristyle', o: 'nigiri' }] }, sashimi = { sel: [{ g: 'nigiristyle', o: 'sashimi' }] };
+  const a = order(1, 2, [L('tori-teppanyaki'), L('sake-teriyaki'), L('cola', { qty: 2 })], 170, 'ana');
   tickets(a).forEach((t) => { d('ticket.bump', { ticketId: t.id, at: T(160) }); d('ticket.bump', { ticketId: t.id, at: T(150) }); d('ticket.bump', { ticketId: t.id, at: T(148) }); });
   pay(a, 120, 'ana', { method: 'card', tip: 300 });
-  const b = order(4, 4, [L('edamame', { sel: [{ g: 'salt', o: 'sea' }] }), L('gyoza', { qty: 2, sel: [{ g: 'gyozafill', o: 'pork' }] }), L('sashimi'), L('wagyu', { qty: 2, sel: [{ g: 'doneness', o: 'mr' }] }), L('asahi', { qty: 4 }), L('mochi', { sel: [{ g: 'mochiflavour', o: 'matcha' }, { g: 'mochiflavour', o: 'yuzu' }] })], 150, 'marc');
-  d('order.fire', { orderId: b, course: 3, at: T(120) }, 'marc');
+  const b = order(4, 4, [L('edamame'), L('gyoza-fried-e', { qty: 2 }), L('sake-2', sashimi), L('dragon', { qty: 2 }), L('asahi-japanese-bier', { qty: 4 }), L('deluxe-boot-plateau')], 150, 'marc');
+  d('order.fire', { orderId: b, course: 2, at: T(130) }, 'marc');
   Object.values(store.state.tickets).filter((t) => t.orderId === b).forEach((t) => ['preparing', 'ready', 'served'].forEach((to, i) => d('ticket.bump', { ticketId: t.id, to, at: T(118 - i * 6) })));
   pay(b, 80, 'marc', { method: 'card', amount: Math.ceil(C.orderTotals(cfg, store.state.orders[b]).due / 2) });
   pay(b, 79, 'marc', { method: 'cash', tendered: 10000 });
-  const c = order(21, 1, [L('salmon-nigiri', { qty: 2 }), L('greentea')], 100, 'ana');
+  const c = order(21, 1, [L('sake-2', { qty: 2, ...nigiri }), L('iced-matcha-latte')], 100, 'ana');
   pay(c, 70, 'ana', { method: 'qr' });
 
   // live tables
-  const t3 = order(3, 2, [L('miso', { qty: 2 }), L('salmon-nigiri'), L('tuna-nigiri'), L('asahi', { qty: 2 })], 42, 'ana');
+  const t3 = order(3, 2, [L('miso-soep', { qty: 2 }), L('sake-2', nigiri), L('maguro', sashimi), L('kirin-japanese-bier', { qty: 2 })], 42, 'ana');
   tickets(t3).forEach((t) => { d('ticket.bump', { ticketId: t.id, at: T(35) }); d('ticket.bump', { ticketId: t.id, at: T(30) }); });
-  order(6, 4, [L('gyoza', { sel: [{ g: 'gyozafill', o: 'veg' }] }), L('karaage'), L('ramen', { sel: [{ g: 'noodle', o: 'hard' }, { g: 'ramenextra', o: 'chashu', sub: [{ g: 'chashustyle', o: 'torched' }] }], note: 'no spring onion' }), L('katsu'), L('wine-glass', { qty: 2, sel: [{ g: 'winecolour', o: 'red' }] }), L('water', { sel: [{ g: 'water', o: 'sparkling' }] })], 24, 'marc');
-  const t8 = order(8, 6, [L('edamame', { qty: 2, sel: [{ g: 'salt', o: 'spicy' }] }), L('yakitori', { qty: 3, sel: [{ g: 'tare', o: 'tare' }] }), L('sashimi'), L('sake', { qty: 3, sel: [{ g: 'saketemp', o: 'warm' }] })], 11, 'ana');
+  order(6, 4, [L('gyoza-fried-e'), L('tori-karage'), L('gebakken-rijst-noodles-met-keuze-veg-tori-karage-of-kip', { sel: [{ g: 'friedbase', o: 'noodles' }, { g: 'friedwith', o: 'karaage' }], note: 'no spring onion' }), L('volcano-roll'), L('huiswijn-rood-merlot-of-carignan', { qty: 2, sel: [{ g: 'redgrape', o: 'merlot' }] }), L('water-plat-bruis-0-5-l', { sel: [{ g: 'water', o: 'sparkling' }] })], 24, 'marc');
+  const t8 = order(8, 6, [L('edamame-spicy', { qty: 2 }), L('yakitori-kip', { qty: 3 }), L('sashimi-combo-zalm-tonijn-16-stuks'), L('sake-warm-koud', { qty: 3, sel: [{ g: 'saketemp', o: 'hot' }] }), L('hendricks', { sel: [{ g: 'tonic', o: 'fentimans' }] })], 11, 'ana');
   tickets(t8).filter((t) => t.station === 'kitchen').forEach((t) => d('ticket.bump', { ticketId: t.id, at: T(8) }));
-  order(null, 0, [L('maki', { qty: 2, sel: [{ g: 'makifill', o: 'sake' }] }), L('cola')], 5, 'marc', { orderType: 'takeaway', name: 'Lotte' });
+  order(null, 0, [L('california-maki', { qty: 2 }), L('cola')], 5, 'marc', { orderType: 'takeaway', name: 'Lotte' });
   // two website orders (v0.5): they come in by themselves and go straight to the kitchen screen
-  d('online.order', { source: 'web', externalId: 'ORD-261206-7KQ2D', orderId: 'web:ORD-261206-7KQ2D', fulfil: 'takeaway', name: 'Lena', readyAt: T(-20), note: 'Spicy: medium', lines: [{ itemId: 'karaage', qty: 2 }, { itemId: 'salmon-nigiri', qty: 1 }], extTotal: 2900, at: T(9) }, 'online');
+  d('online.order', { source: 'web', externalId: 'ORD-261206-7KQ2D', orderId: 'web:ORD-261206-7KQ2D', fulfil: 'takeaway', name: 'Lena', readyAt: T(-20), note: 'Spicy: medium', lines: [{ itemId: 'tori-karage', qty: 2 }, { itemId: 'rainbow', qty: 1 }], extTotal: 3300, at: T(9) }, 'online');
   Object.values(store.state.tickets).filter((t) => t.orderId === 'web:ORD-261206-7KQ2D' && t.station === 'kitchen').forEach((t) => d('ticket.bump', { ticketId: t.id, at: T(6) }));
-  d('online.order', { source: 'web', externalId: 'ORD-261206-3MX8B', orderId: 'web:ORD-261206-3MX8B', fulfil: 'takeaway', name: 'Ward', readyAt: T(-35), note: '', lines: [{ itemId: 'ramen', qty: 1 }, { itemId: 'gyoza', qty: 1 }], at: T(2) }, 'online');
+  d('online.order', { source: 'web', externalId: 'ORD-261206-3MX8B', orderId: 'web:ORD-261206-3MX8B', fulfil: 'takeaway', name: 'Ward', readyAt: T(-35), note: '', lines: [{ itemId: 'drunken-shrimp', qty: 1 }, { itemId: 'nani-special', qty: 1 }, { itemId: 'pikante-zalm', qty: 1 }], at: T(2) }, 'online');
   // stock (v0.6)
   [['zalm', 'Salmon', 'kg', 'Fish supplier', 3, 1.5], ['tonijn', 'Tuna', 'kg', 'Fish supplier', 2, 2.8], ['nori', 'Nori', 'pack', 'Asian wholesaler', 4, 0],
     ['rijst', 'Sushi rice', 'bag', 'Asian wholesaler', 2, 6], ['asahi', 'Asahi', 'crate', 'Drinks', 2, 5], ['avocado', 'Avocado', 'piece', 'Greengrocer', 10, 7]]
@@ -53,5 +54,5 @@ globalThis.TF_SEED = ({ store, C, uid, ctx }) => {
   store.base.state.serviceLog = days.filter((x) => x[1]).reverse().map(([ago, sales, orders, covers, online, avgMin]) => ({ at: T(ago * 1440), kind: 'day', openedAt: T(ago * 1440 + 360), orders, online, covers, sales: sales * 100, voids: 1, kitchen: { tickets: orders * 2, avgMin, late: Math.round(orders / 12) } }));
   store._view = null;
   d('table.reserve', { tableId: 11, reserved: true }, 'sam');
-  d('item.soldout', { itemId: 'matcha-tiramisu', soldOut: true }, 'sam');
+  d('item.soldout', { itemId: 'unagi-kabayaki', soldOut: true }, 'sam');
 };
