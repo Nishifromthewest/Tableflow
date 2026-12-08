@@ -120,7 +120,11 @@ Last update: 5 Dec 2026 (v0.3.0, Satoshi, overnight sprint: see docs/platform-au
 - [ ] On site: put `online.json` with the website's pull key in the data folder; test one order end to end
 - [ ] Import the website menu once the chef has checked the allergens
 - [ ] Hardware for the pilot (see the business plan): mini PC as server, 1 kitchen tablet, 1 kitchen printer
-- [ ] Load NANI's real menu, stations and tables into the config
+- [x] Full NANI menu in the config (8 Dec 2026): 190 dishes and drinks from the printed menu, with the choices staff must ask (nigiri or sashimi, hosomaki or temaki, sake hot or cold, tonic, water, whisky, martini, grape, fried rice or noodles). Script `06_Operations_TableFlow_import/broaden_menu.mjs`
+- [ ] 16 drinks printed without a price sit hidden at € 0: Nish sets the prices, then show them in the menu editor
+- [ ] Website: let guests pick the same choices (nigiri or sashimi, etc.) and send them with the order; today the ticket says "choice missing, ask the guest"
+- [ ] Load NANI's real tables and floor plan into the config
+- [x] Web demo runs on NANI's real menu (`demo/menu-nani.json`)
 - [x] Pilot runbook (`docs/pilot-runbook.md`) and a Dutch staff card (project folder `14_IT_TableFlow/`), both drafts
 - [ ] Staff training (15 min)
 - [ ] Collect feedback after each service for the first 2 weeks

@@ -20,6 +20,8 @@ appjs = appjs.replace("if ('serviceWorker' in navigator && location.protocol !==
 seed = (root / 'demo' / 'seed.js').read_text(encoding='utf-8')
 config = json.loads(read('data/config.json'))
 config['location']['name'] = 'Demo Izakaya'
+# The demo runs on NANI's real public menu (190 dishes and drinks, with their choices).
+config['menu'] = {k: v for k, v in json.loads((root / 'demo' / 'menu-nani.json').read_text(encoding='utf-8')).items() if not k.startswith('_')}
 
 html = read('index.html')
 html = html.replace('<link rel="manifest" href="manifest.webmanifest">\n', '').replace('<link rel="icon" href="icon.svg" type="image/svg+xml">\n', '')

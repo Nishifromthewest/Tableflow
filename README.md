@@ -26,6 +26,8 @@ Demo PINs: Ana 1111, Marc 2222, Sam (manager) 9999, Kitchen 0000. Change them be
 
 Without the server you can also open `app/` from any static host. In that mode one tablet works on its own and the data stays on that device (demo).
 
+Single-file web demo: `python3 demo/build.py` writes `demo/tableflow-demo.html` with a sample service on NANI's real menu (`demo/menu-nani.json`). Manager PIN 9999.
+
 ## What works
 - **Floor plan:** zones, table states (free, in use, food ready, reserved), covers, move table, takeaway orders.
 - **Ordering:**
