@@ -554,13 +554,15 @@ function renderDashboard() {
 function renderStock() {
   const r = C.stockReport(S(), new Date().toISOString());
   const groups = {};
-  for (const x of r.items) (groups[x.supplier || 'No supplier'] ||= []).push(x);
+  // Counted by group (Vis, Drank...) when the list has groups, otherwise by supplier.
+  const byGroup = r.items.some((x) => x.group);
+  for (const x of r.items) (groups[byGroup ? x.group || 'Other' : x.supplier || 'No supplier'] ||= []).push(x);
   const badge = (x) => x.status === 'out' ? '<span class="st out">Out</span>' : x.status === 'low' ? '<span class="st low">Low</span>' : x.status === 'uncounted' ? '<span class="st">Not counted</span>' : '<span class="st ok">OK</span>';
   return `<div class="pane"><div class="row wrap" style="margin-bottom:12px"><div class="grow"><div style="font-size:18px;font-weight:600">Stock</div>
       <div class="muted">${r.out} out · ${r.low} low${r.stale.length ? ` · ${r.stale.length} not counted in 3 days` : ''}</div></div>
       ${isManager() ? '<button class="btn sm" data-act="stock-mail">Daily mail</button><button class="btn sm" data-act="stock-import">Import list</button><button class="btn sm primary" data-act="stock-new">+ Item</button>' : ''}</div>
     ${r.items.length ? Object.entries(groups).sort(([a], [b]) => a.localeCompare(b)).map(([sup, list]) => `<div class="card"><div class="h-label">${esc(sup)}</div><table class="t">
-      ${list.map((x) => `<tr><td><b>${esc(x.name)}</b> ${badge(x)}<div class="dim" style="font-size:12px">minimum ${String(x.min).replace('.', ',')} ${esc(x.unit)}${x.countedAt ? ` · counted ${new Date(x.countedAt).toLocaleDateString('nl-BE')} ${hm(x.countedAt)} by ${esc(staffName(x.countedBy))}` : ''}</div></td>
+      ${list.map((x) => `<tr><td><b>${esc(x.name)}</b> ${badge(x)}<div class="dim" style="font-size:12px">minimum ${String(x.min).replace('.', ',')} ${esc(x.unit)}${byGroup && x.supplier ? ` · ${esc(x.supplier)}` : ''}${x.countedAt ? ` · counted ${new Date(x.countedAt).toLocaleDateString('nl-BE')} ${hm(x.countedAt)} by ${esc(staffName(x.countedBy))}` : ''}</div></td>
         <td class="n mono" style="font-size:18px">${x.qty == null ? '—' : String(x.qty).replace('.', ',')} <span class="dim" style="font-size:12px">${esc(x.unit)}</span></td>
         <td class="n" style="white-space:nowrap"><button class="btn sm" data-act="stock-count" data-id="${esc(x.id)}">Count</button>${isManager() ? ` <button class="btn sm ghost" data-act="stock-edit" data-id="${esc(x.id)}">Edit</button>` : ''}</td></tr>`).join('')}</table></div>`).join('')
       : `<div class="empty">No stock items yet.${isManager() ? ' Add the products you want to keep an eye on, with a minimum.' : ' A manager adds them.'}</div>`}</div>`;
@@ -572,6 +574,7 @@ function stockItemForm(x, mgr, tok) {
     <div class="row"><div class="grow"><label class="muted">Unit</label><input id="si-unit" value="${esc(x?.unit || '')}" placeholder="kg, pak, fles" maxlength="12"></div>
       <div class="grow"><label class="muted">Minimum</label><input id="si-min" inputmode="decimal" value="${x?.min ?? ''}"></div></div>
     <label class="muted">Supplier</label><input id="si-sup" value="${esc(x?.supplier || '')}" maxlength="60">
+    <label class="muted">Group (where it is counted, e.g. Vis, Drank)</label><input id="si-group" value="${esc(x?.group || '')}" maxlength="30">
     ${isNew ? '' : `<label class="row"><input type="checkbox" style="width:auto" id="si-hide" ${x.hidden ? 'checked' : ''}> <span>Not used any more (hide)</span></label>`}</div>
     <div class="row" style="margin-top:14px"><button class="btn grow" data-act="modal-close">Cancel</button><button class="btn primary grow" data-act="stock-save">Save</button></div>`, { id: x?.id || null, mgr, tok });
 }
@@ -591,7 +594,7 @@ function parseStockFile(text) {
     const id = r.id && /^[a-z0-9][a-z0-9-]{0,39}$/.test(r.id) ? r.id : C.slugId(name, taken).slice(0, 40);
     taken.push(id);
     const min = stockNum(r.min ?? r.minimum ?? 0);
-    return { id, name, unit: String(r.unit || r.eenheid || '').slice(0, 12), supplier: String(r.supplier || r.leverancier || '').slice(0, 60), min: min == null || min < 0 ? 0 : min };
+    return { id, name, unit: String(r.unit || r.eenheid || '').slice(0, 12), supplier: String(r.supplier || r.leverancier || '').slice(0, 60), group: String(r.group || r.groep || '').slice(0, 30), min: min == null || min < 0 ? 0 : min };
   });
 }
 const stockNum = (v) => { const n = Number(String(v).replace(',', '.').trim()); return String(v).trim() === '' || !Number.isFinite(n) ? null : n; };
@@ -985,7 +988,7 @@ const A = {
       const cur = S().stock || {};
       const fresh = rows.filter((r) => !cur[r.id]).length;
       openModal(() => `<div class="modal-title">Import stock list</div><div class="modal-sub">${rows.length} products: ${fresh} new, ${rows.length - fresh} update an existing one. Counts stay as they are.</div>
-        <div class="muted" style="max-height:240px;overflow:auto;font-size:13px">${rows.map((r) => `${esc(r.name)} <span class="dim">· ${esc(r.supplier)} · min ${r.min} ${esc(r.unit)}</span>`).join('<br>')}</div>
+        <div class="muted" style="max-height:240px;overflow:auto;font-size:13px">${rows.map((r) => `${esc(r.name)} <span class="dim">· ${esc(r.group ? r.group + ' · ' : '')}${esc(r.supplier)} · min ${r.min} ${esc(r.unit)}</span>`).join('<br>')}</div>
         <div class="row" style="margin-top:14px"><button class="btn grow" data-act="modal-close">Cancel</button><button class="btn primary grow" data-act="stock-import-go">Import ${rows.length}</button></div>`, { rows, mgr, tok });
     };
     inp.click();
@@ -1001,7 +1004,7 @@ const A = {
     if (!name) return toast('Give it a name', 'err');
     if (min == null || min < 0) return toast('Minimum: a number, 0 or more', 'err');
     const taken = Object.keys(S().stock || {});
-    const item = { id: m.id || C.slugId(name, taken).slice(0, 40), name, unit: $('si-unit').value.trim(), supplier: $('si-sup').value.trim(), min, ...(m.id ? { hidden: $('si-hide').checked } : {}) };
+    const item = { id: m.id || C.slugId(name, taken).slice(0, 40), name, unit: $('si-unit').value.trim(), supplier: $('si-sup').value.trim(), group: $('si-group').value.trim(), min, ...(m.id ? { hidden: $('si-hide').checked } : {}) };
     if (act('stock.item', { item, staff: m.mgr.id }, { staff: m.tok })) { closeModal(); toast('Saved', 'ok'); }
   },
   'stock-count': (d) => { const x = S().stock[d.id]; promptBox(`Count: ${x.name}`, `How many ${x.unit || ''} are there now?`, { value: x.qty == null ? '' : String(x.qty).replace('.', ','), inputmode: 'decimal', okLabel: 'Save', onOk: (v) => { const n = stockNum(v); if (n == null || n < 0) return toast('A number, 0 or more', 'err'); act('stock.count', { itemId: x.id, qty: n }); } }); },

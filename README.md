@@ -1,4 +1,4 @@
-# Noren OS v0.6 (code name TableFlow)
+# Noren OS v0.7 (code name TableFlow)
 
 The product is called **Noren OS** (see `docs/brand.md`). Inside the code it keeps its code name TableFlow.
 
@@ -8,7 +8,7 @@ An offline-first restaurant POS, kitchen display and day-report system for table
 ```
 TF_KEY=<long random key> node server/server.js     # then open http://<server-ip>:8080/?key=<key> once on every tablet
 TF_ALLOW_OPEN=1 node server/server.js              # test on your own computer only (no key)
-npm test                                           # 56 tests: core rules + the server over real HTTP
+npm test                                           # 58 tests: core rules + the server over real HTTP
 NODE_PATH=$(npm root -g) node test/e2e/browser.mjs [pilot]   # browser run (needs Playwright + Chromium)
 ```
 Demo PINs: Ana 1111, Marc 2222, Sam (manager) 9999, Kitchen 0000. Change them before any real use:
@@ -40,7 +40,7 @@ Single-file web demo: `python3 demo/build.py` writes `demo/tableflow-demo.html` 
   - Bump and recall, and a beep on new tickets.
   - A device can be set as a dedicated kitchen screen.
 - **Printing (v0.7):** food and drink tickets per station, a front-of-house copy of each order, pickup slips for takeaway and website orders, and customer receipts, on 80 mm ESC/POS network printers. Routes per station and per zone, a backup printer per printer, a printer check in Settings and a Print button on each kitchen ticket. Set it up in `data/printers.json` (`docs/printers.md`). Without a printer, tickets go to `data/print-log.txt`.
-- **Stock list import (v0.7):** Stock tab, Import list: a JSON or CSV (;) file with id, name, unit, supplier, min.
+- **Stock list import (v0.7):** Stock tab, Import list: a JSON or CSV (;) file with id, name, unit, supplier, min and an optional group (where it is counted: Vis, Drank...). The Stock tab then lists products by group.
 - **Payments:**
   - Full bill, split equally, split by item, split by seat.
   - Card, cash (with change), QR.
