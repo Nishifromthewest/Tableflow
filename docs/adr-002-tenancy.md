@@ -19,7 +19,7 @@
 
 ### 2. PINs only on the server
 - `/api/config` returns staff without PINs, plus `pinLengths`.
-- `/api/login` checks a PIN against `sha256("tf-pin:<location>:<pin>")`. After 5 wrong tries from one address, that address waits 5 minutes. A successful login returns a 24-hour session token.
+- `/api/login` checks a PIN against `sha256("tf-pin:<location>:<pin>")`. After 5 wrong tries from one address, that address waits 5 minutes. After 20 wrong tries in 15 minutes it waits too, even when right PINs came in between (v0.7.1): someone with a PIN of their own could otherwise keep guessing a manager's. A successful login returns a 24-hour session token.
 - `server/staff-pin.js` writes `pinHash`, so a plain `pin` is optional.
 
 ### 3. Sessions for sensitive events
@@ -36,9 +36,13 @@
 - The tablet attaches `auth: {staff, approver}`. The server checks it before the reducer and never stores or broadcasts it.
 - The reducer separately checks roles on every device: kitchen staff cannot take orders or money, and manager-only events need a manager as the person or the approver.
 
+- Closed days (`/api/archive`, `/api/reports`) need a manager's session token in the `x-tf-session` header (v0.7.1). A tablet key alone gets 403.
+
 ### 4. Writes
 - A POST needs the key in the `x-tf-key` header and a JSON body. A web page in the tablet's browser cannot send that cross-site.
 - The key in the URL is accepted only for GET, because EventSource needs it there.
+
+- Limits (v0.7.1): 60 new online orders per integration key in 10 minutes, 30 test prints and reprints a minute per restaurant, the stock mail "Send now" once a minute.
 
 ### 5. Backups
 - With `TF_BACKUP_DIR` set, the server copies the whole data folder there after every Z (and on a manager request).
