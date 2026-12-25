@@ -1,5 +1,6 @@
 // app.js: TableFlow tablet UI (POS, kitchen display, reports, staff, settings).
 import * as C from './core.js';
+import * as R from './reservations.js';
 import { Store, LS, uid, download } from './store.js';
 
 const store = new Store();
@@ -163,17 +164,48 @@ function renderTop() {
   $('who').textContent = ui.kdsMode ? 'KDS' : (ui.user?.name || '—');
 }
 
+// ---------- BOOKINGS (from the website, see docs/reservations.md) ----------
+const guestsText = (n) => `${n} ${n === 1 ? 'guest' : 'guests'}`;
+const seatingBooking = () => (ui.seating ? store.reservations.find((r) => r.id === ui.seating && r.status === 'ok') || null : null);
+function bookingRow(r, tableId = null) {
+  const label = { in: 'Seated', done: 'Left', noshow: 'No-show', wait: 'Waiting list' }[r.status];
+  const at = (n, a, cls = 'ghost') => `<button class="btn sm ${cls}" data-act="${a}" data-id="${esc(r.id)}">${n}</button>`;
+  const buttons = r.status === 'ok' ? at('Seat', tableId == null ? 'booking-seat' : 'booking-seat-here', 'primary') + (Date.parse(r.at) < Date.now() ? at('No-show', 'booking-noshow') : '')
+    : r.status === 'in' ? at('Left', 'booking-left') : r.status === 'noshow' ? at('Undo', 'booking-undo') : '';
+  return `<div class="bk ${r.status}"><div class="bk-t mono">${hm(r.at)}</div><div class="grow"><b>${esc(r.name || 'Guest')}</b> · ${guestsText(r.guests)}
+    <div class="muted">${r.tables.length ? `Table ${esc(r.tables.join(' + '))}` : 'No table yet'}${label ? ` · ${label}` : ''}</div>${r.note ? `<div class="bk-note">${esc(r.note)}</div>` : ''}</div>${buttons}</div>`;
+}
+function renderBookings() {
+  const list = [...store.reservations].sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+  const n = R.counts(list); const late = store.resv?.error;
+  return `<div class="modal-title">Bookings today</div><div class="modal-sub">${n.due} to come, ${guestsText(n.guests)}${n.waiting ? ` · ${n.waiting} on the waiting list` : ''}. New bookings and changes: on the website, under Reservaties.</div>
+    ${late ? `<div class="warn">The website cannot be reached (${esc(late)}). This is the last list that came in.</div>` : ''}
+    ${list.length ? list.map((r) => bookingRow(r)).join('') : '<div class="empty">No bookings today</div>'}
+    <div class="row" style="margin-top:14px"><button class="btn grow" data-act="modal-close">Close</button></div>`;
+}
+// Open the table with the number of guests filled in, and tell the website that they are here.
+function seatBooking(r, tableId) {
+  const orderId = uid(device);
+  if (!act('order.open', { orderId, tableId, covers: r.guests })) return;
+  store.setReservation({ id: r.id, status: 'in', tableId, orderId });
+  ui.seating = null; ui.tableId = tableId; ui.orderId = orderId; ui.tab = 'order';
+}
+
 // ---------- FLOOR ----------
 function orderOfTable(id) { const t = S().tables[id]; return t?.orderId ? S().orders[t.orderId] : null; }
 function renderFloor() {
   const s = S(); const c = cfg();
   const zones = Object.entries(c.zones);
   const takeaways = Object.values(s.orders).filter((o) => o.status === 'open' && o.tableId == null);
-  const st = (id) => C.tableStatus(s, id);
+  const now = Date.now(); const resv = store.reservations;
+  const st = (id) => { const x = C.tableStatus(s, id); return x === 'available' && R.isSoon(R.nextAt(resv, id, now), now) ? 'reserved' : x; };
   const counts = { occupied: 0, ready: 0, available: 0, reserved: 0 };
   c.tables.forEach((t) => counts[st(t.id)]++);
   let html = `<div class="pane"><div class="row wrap" style="margin-bottom:6px"><div class="grow muted">${counts.occupied + counts.ready} in use · ${counts.available} free · ${counts.ready} food ready · ${counts.reserved} reserved</div>
+    ${store.resv ? `<button class="btn sm" data-act="bookings">Bookings <span class="mono">${R.counts(resv).due}</span></button>` : ''}
     <button class="btn sm primary" data-act="new-takeaway">+ Takeaway</button></div>`;
+  const seating = seatingBooking();
+  if (seating) html += `<div class="note"><span class="grow">Tap a free table for <b>${esc(seating.name)}</b>, ${guestsText(seating.guests)}.</span><button class="btn sm ghost" data-act="seating-stop">Cancel</button></div>`;
   for (const [z, name] of zones) {
     const list = c.tables.filter((t) => t.zone === z);
     if (!list.length) continue;
@@ -181,10 +213,12 @@ function renderFloor() {
     for (const t of list) {
       const status = st(t.id); const o = orderOfTable(t.id);
       const tot = o ? C.orderTotals(c, o) : null;
+      const next = R.nextAt(resv, t.id, now);
+      const nextLine = next ? `<div class="tnext">${hm(next.at)} ${esc(next.name)} · ${next.guests}</div>` : '';
       const dot = { available: 'var(--text3)', ready: 'var(--green)', occupied: 'var(--accent)', reserved: 'var(--purple)' }[status];
       html += `<div class="tcard ${status} ${ui.tableId === t.id ? 'selected' : ''}" data-act="table" data-id="${t.id}">
         <div class="tdot" style="background:${dot}"></div><div class="tnum">${t.id}</div>
-        <div class="tinfo">${o ? `${o.covers || '?'}/${t.seats} · ${esc(staffName(o.server))}<br>${mins(o.openedAt)} min · <span class="mono" style="white-space:nowrap">${eur(tot.due)}</span>` : status === 'reserved' ? 'Reserved' : `${t.seats} ${t.seats === 1 ? 'seat' : 'seats'}`}</div></div>`;
+        <div class="tinfo">${o ? `${o.covers || '?'}/${t.seats} · ${esc(staffName(o.server))}<br>${mins(o.openedAt)} min · <span class="mono" style="white-space:nowrap">${eur(tot.due)}</span>` : status === 'reserved' ? 'Reserved' : `${t.seats} ${t.seats === 1 ? 'seat' : 'seats'}`}</div>${!o || R.isSoon(next, now) ? nextLine : ''}</div>`;
     }
     html += '</div>';
   }
@@ -223,6 +257,12 @@ function lineHtml(o, l, editable) {
     <span class="p">${eur(l.unit * l.qty)}</span></div>`;
 }
 
+function tableBookings(tableId) {
+  const here = R.atTable(store.reservations, tableId).filter((r) => r.status === 'ok').sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+  const s = seatingBooking();
+  const rows = [...(s && !here.some((r) => r.id === s.id) ? [s] : []), ...here];
+  return rows.length ? rows.map((r) => bookingRow(r, tableId)).join('') : '<div class="empty">No open order</div>';
+}
 function orderSide(where) {
   const o = currentOrder(); const c = cfg();
   if (ui.tableId == null && !o) return `<aside class="side"><div class="side-head"><div class="side-title">Select a table</div><div class="side-sub">Tap a table or start a takeaway</div></div><div class="side-body"><div class="empty">Nothing selected</div></div></aside>`;
@@ -230,7 +270,7 @@ function orderSide(where) {
   if (!o) {
     const reserved = S().tables[ui.tableId]?.reserved;
     return `<aside class="side"><div class="side-head"><div class="side-title">${title}</div><div class="side-sub">${reserved ? 'Reserved' : 'Free'}</div></div>
-      <div class="side-body"><div class="empty">No open order</div></div>
+      <div class="side-body">${tableBookings(ui.tableId)}</div>
       <div class="side-foot"><button class="btn primary block" data-act="open-table">Open table</button>
       <button class="btn ghost block" data-act="reserve">${reserved ? 'Remove reservation' : 'Mark reserved'}</button></div></aside>`;
   }
@@ -853,6 +893,20 @@ const A = {
   'modal-ok': () => { const fn = modalState.onOk; closeModal(); fn(); render(); },
   'prompt-ok': () => { const v = $('prompt-in').value; const fn = modalState.onOk; closeModal(); fn(v); render(); },
   'table': (d) => { ui.tableId = Number(d.id); ui.orderId = null; render(); },
+  'bookings': () => openModal(renderBookings, {}, true),
+  'booking-seat': (d) => {
+    const r = store.reservations.find((x) => x.id === d.id); closeModal();
+    if (!r) return render();
+    const free = r.tables.map(Number).find((id) => S().tables[id] && !S().tables[id].orderId);
+    if (free != null) seatBooking(r, free);
+    else { ui.seating = r.id; ui.tab = 'floor'; ui.tableId = null; } // no table yet, or it is still in use
+    render();
+  },
+  'booking-seat-here': (d) => { const r = store.reservations.find((x) => x.id === d.id); if (r) seatBooking(r, ui.tableId); render(); },
+  'booking-noshow': (d) => { store.setReservation({ id: d.id, status: 'noshow' }); if (modalState) renderModal(); },
+  'booking-left': (d) => { store.setReservation({ id: d.id, status: 'done' }); if (modalState) renderModal(); },
+  'booking-undo': (d) => { store.setReservation({ id: d.id, status: 'ok' }); if (modalState) renderModal(); },
+  'seating-stop': () => { ui.seating = null; render(); },
   'open-order': (d) => { ui.tableId = null; ui.orderId = d.id; render(); },
   'open-table': () => {
     const t = cfg().tables.find((x) => x.id === ui.tableId);

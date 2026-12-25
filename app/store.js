@@ -6,6 +6,7 @@
 //   Wi-Fi down = the tablet keeps working; the outbox is sent when it comes back.
 // - "local": no server (single tablet, demo). Events are applied and saved on the device only.
 import * as C from './core.js';
+import * as R from './reservations.js';
 
 const LS = {
   get: (k, d) => { try { const v = localStorage.getItem('tf.' + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
@@ -25,6 +26,8 @@ export class Store {
     this.sending = false;
     this.key = LS.get('key', '');
     this.needsKey = false;
+    this.resv = LS.get('resv', null); // today's bookings, a copy (also there when Wi-Fi is down)
+    this.resvOut = LS.get('resvOut', []); // arrived / left / no-show, still to be sent
     this.rejected = LS.get('rejected', []); // my events the server refused (shown to staff until dismissed)
   }
 
@@ -208,6 +211,7 @@ export class Store {
         this.online = true;
         // Website orders held back or a broken link to the website: shown as an alert on every tablet.
         fetch('api/health', { headers: this.headers(), cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).then((h) => { if (h) { this.onlineInfo = h.online ? { held: h.online.held || [], error: h.online.lastError } : null; this.emitChange({}); } }).catch(() => {});
+        this.flushReservations().then(() => fetch('api/reservations', { headers: this.headers(), cache: 'no-store' })).then((r) => (r.ok ? r.json() : null)).then((v) => { if (v) this.takeReservations(v); }).catch(() => {});
         // anything still in the outbox that the server already has is harmless: it de-duplicates by id
         this.emitChange({});
         this.flush();
@@ -225,6 +229,7 @@ export class Store {
         // it is dead (seen on Chrome after Wi-Fi drops), so do not trust readyState alone.
         if (this.mode === 'server' && !this.online) this.connect();
         if (this.outbox.length) this.flush();
+        if (this.online && this.resvOut.length) this.flushReservations().catch(() => {});
       }, 8000);
     }
   }
@@ -236,6 +241,7 @@ export class Store {
       if (e.type.startsWith('sys.')) {
         sys.push(e);
         if (e.type === 'sys.config' && e.configVersion !== this.config?.configVersion) this.reloadConfig();
+        if (e.type === 'sys.reservations') this.takeReservations(e);
         if (e.type === 'sys.online') this.onlineInfo = { held: e.held || [], error: e.error || null };
         continue;
       }
@@ -251,6 +257,36 @@ export class Store {
     LS.set('outbox', this.outbox);
     this.base = { seq, state: st }; LS.set('base', this.base);
     this.emitChange({ remote: events, sys });
+  }
+
+  // ---------- reservations: a copy of the website's list, see app/reservations.js ----------
+  takeReservations(v) {
+    this.resv = v.on ? { day: v.day, reservations: v.reservations, error: v.error || null } : null;
+    LS.set('resv', this.resv); this.emitChange({});
+  }
+  get reservations() {
+    const now = Date.now(); const list = R.current(this.resv, now);
+    if (this.resv && this.resv.day < R.serviceDay(now)) { this.resv = null; LS.set('resv', null); } // yesterday's names go
+    return list.map((r) => { const o = this.resvOut.findLast((x) => x.id === r.id); return o ? { ...r, status: o.status, tables: o.tableId != null && !r.tables.includes(String(o.tableId)) ? [String(o.tableId)] : r.tables } : r; });
+  }
+  setReservation(change) {
+    this.resvOut.push({ ...change, day: R.serviceDay(Date.now()) }); LS.set('resvOut', this.resvOut);
+    this.emitChange({}); this.flushReservations().catch(() => {});
+  }
+  async flushReservations() {
+    if (this.resvSending || this.mode !== 'server') return;
+    this.resvSending = true;
+    try {
+      while (this.resvOut.length) {
+        const { day, ...body } = this.resvOut[0];
+        if (day === R.serviceDay(Date.now())) {
+          const r = await fetch('api/reservations/status', { method: 'POST', headers: this.headers(), body: JSON.stringify(body) });
+          if (r.status === 401 || r.status === 403 || r.status >= 500) return; // try again later
+          if (!r.ok) { this.lastError = (await r.json().catch(() => ({}))).error || 'Booking not changed'; }
+        }
+        this.resvOut.shift(); LS.set('resvOut', this.resvOut);
+      }
+    } finally { this.resvSending = false; }
   }
 
   noteRejected(e, msg) {

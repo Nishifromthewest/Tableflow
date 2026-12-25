@@ -17,6 +17,7 @@ import { Ticket, kitchenTicket, orderTicket, pickupTicket, receiptTicket, send }
 import { normalize, targets, check as checkPrinters, probe } from './printers.js';
 import { backup } from './backup.js';
 import { readPullConfig, startOnlinePull } from './online.js';
+import { readReservationsConfig, startReservations } from './reservations.js';
 import { readMailConfig, startStockMail, stockMail } from './mail.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -418,6 +419,9 @@ export function createApp({ dataDir, appDir = path.join(ROOT, 'app'), singleKey 
   for (const t of reg.tenants.values()) {
     const cfg = readPullConfig(t.dir);
     if (cfg) { t.onlinePull = startOnlinePull(t, cfg, { fetch, log, autoStart: onlinePull }); log.log(`${t.id}: online orders from ${new URL(cfg.feedUrl).host}`); }
+    // Bookings from the website on the floor plan: only with a reservations.json (server/reservations.js).
+    const rc = readReservationsConfig(t.dir);
+    if (rc) { t.reservations = startReservations(t, rc, { fetch, log, autoStart: onlinePull }); log.log(`${t.id}: reservations from ${new URL(rc.url).host}`); }
     // Daily stock mail: only with a mail.json in the restaurant's folder.
     const mc = readMailConfig(t.dir);
     if (mc) { t.stockMail = startStockMail(t, mc, { log, autoStart: onlinePull, ...(sendMailFn ? { send: sendMailFn } : {}) }); log.log(`${t.id}: daily stock mail at ${mc.at}`); }
@@ -513,6 +517,12 @@ export function createApp({ dataDir, appDir = path.join(ROOT, 'app'), singleKey 
           t.logout(token); return json(res, 200, { ok: true });
         }
         if (url.pathname === '/api/health') return json(res, 200, { ok: true, location: t.id, seq: t.seq, day: t.state.day.no, version: C.VERSION, online: t.onlinePull ? (({ lastOkAt, lastError, held }) => ({ lastOkAt, lastError, held }))(t.onlinePull.status()) : null });
+        if (url.pathname === '/api/reservations' && req.method === 'GET') return json(res, 200, t.reservations?.view() || { on: false, reservations: [] });
+        if (url.pathname === '/api/reservations/status' && req.method === 'POST') {
+          if (!t.reservations) return json(res, 404, { error: 'Reservations are off' });
+          const r = t.reservations.setStatus(await readBody(req, 1e4));
+          return json(res, r.error ? 400 : 200, r);
+        }
         if (url.pathname === '/api/config') return json(res, 200, t.publicConfig);
         if (url.pathname === '/api/state') {
           const ids = (url.searchParams.get('ids') || '').split(',').filter(Boolean).slice(0, 5000);
@@ -600,7 +610,7 @@ export function createApp({ dataDir, appDir = path.join(ROOT, 'app'), singleKey 
 
   const saveAll = () => { for (const t of reg.tenants.values()) t.writeSnapshot(); };
   const close = () => new Promise((resolve) => {
-    for (const t of reg.tenants.values()) { t.onlinePull?.stop(); t.stockMail?.stop(); for (const c of t.clients) c.end(); }
+    for (const t of reg.tenants.values()) { t.onlinePull?.stop(); t.reservations?.stop(); t.stockMail?.stop(); for (const c of t.clients) c.end(); }
     saveAll(); server.close(() => resolve());
   });
   return { server, reg, saveAll, close };

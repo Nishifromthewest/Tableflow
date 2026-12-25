@@ -213,3 +213,9 @@ table.t td.n,table.t th.n{text-align:right;font-family:var(--mono)}
 .bar-row .bv{text-align:right;font-size:13px}
 .st{font-size:11px;font-family:var(--mono);border-radius:4px;padding:1px 6px;margin-left:6px;background:var(--bg4);color:var(--text2)}
 .st.out{background:var(--red);color:#fff}.st.low{background:var(--orange);color:#111}.st.ok{color:var(--green)}
+/* bookings from the website */
+.tnext{margin-top:6px;font-size:12px;color:var(--purple);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bk{display:flex;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid var(--border2)}
+.bk-t{min-width:46px;font-size:15px}
+.bk-note{color:var(--orange);font-size:13px;margin-top:2px;overflow-wrap:anywhere}
+.bk.done,.bk.noshow{opacity:.55}

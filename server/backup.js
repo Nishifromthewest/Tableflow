@@ -11,9 +11,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+// The copy of today's bookings has guests' names in it and comes back from the website by itself: skipped.
 // Session files hold live login tokens (hashed): they are not needed to restore and are skipped.
 // devices.json (hashed tablet keys) is copied so linked tablets keep working after a restore.
-const SKIP = new Set(['sessions.json', 'print-log.txt']);
+const SKIP = new Set(['sessions.json', 'print-log.txt', 'reservations-today.json']);
 
 export function backup(dataDir, backupDir, { keep = 30, now = new Date() } = {}) {
   const src = path.resolve(dataDir); const dstRoot = path.resolve(backupDir);

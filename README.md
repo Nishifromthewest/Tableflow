@@ -1,4 +1,4 @@
-# Noren OS v0.7 (code name TableFlow)
+# Noren OS v0.8 (code name TableFlow)
 
 The product is called **Noren OS** (see `docs/brand.md`). Inside the code it keeps its code name TableFlow.
 
@@ -40,6 +40,7 @@ Single-file web demo: `python3 demo/build.py` writes `demo/tableflow-demo.html` 
   - Bump and recall, and a beep on new tickets.
   - A device can be set as a dedicated kitchen screen.
 - **Printing (v0.7):** food and drink tickets per station, a front-of-house copy of each order, pickup slips for takeaway and website orders, and customer receipts, on 80 mm ESC/POS network printers. Routes per station and per zone, a backup printer per printer, a printer check in Settings and a Print button on each kitchen ticket. Set it up in `data/printers.json` (`docs/printers.md`). Without a printer, tickets go to `data/print-log.txt`.
+- **Reservations (v0.8):** today's bookings from the restaurant's website on the floor plan: seat a party with the guests filled in, see allergies, mark no-shows. Off until a `reservations.json` sits in the data folder. See `docs/reservations.md`.
 - **Stock list import (v0.7):** Stock tab, Import list: a JSON or CSV (;) file with id, name, unit, supplier, min and an optional group (where it is counted: Vis, Drank...). The Stock tab then lists products by group.
 - **Payments:**
   - Full bill, split equally, split by item, split by seat.
