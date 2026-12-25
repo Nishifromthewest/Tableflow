@@ -74,6 +74,14 @@ Last update: 5 Dec 2026 (v0.3.0, Satoshi, overnight sprint: see docs/platform-au
 - [ ] Offline sign-in stores PIN hashes on the tablet: consider per-device secrets or a longer PIN
 - [x] Config versioning: replay with the config the log was written under, adopt the new config after (v0.3.1)
 
+## v0.7.1 safety check (24 Dec 2026)
+- [x] Limits: wrong PINs in total per tablet, online orders per key, test prints and reprints, "Send now" stock mail
+- [x] Closed days (archive, period report API) need a manager PIN, not only a tablet key
+- [x] One retry at a time while offline; a refused website order no longer fills the log every 15 seconds
+- [x] Keyboard and screen reader: tables are buttons, dialogs hold and return the focus, PIN by keyboard, labels, contrast, zoom allowed. Typing survives an update from another tablet
+- [ ] Every tablet still receives today's receipts and hours (needed to work offline). Decide before selling to others if servers may hold that.
+- [ ] Try the new focus behaviour on the real iPad (tested in Chromium only)
+
 ## Phase 3: Restaurant-Critical Features (P0)
 
 - [x] **Offline mode:** local outbox and sync on reconnect (browser-tested)

@@ -32,6 +32,8 @@ Money in cents. `itemId` is the menu id in TableFlow (NANI: the same ids as the 
 |---|---|
 | 200 `{ok, orderId, duplicate}` | Taken in. Sending the same `externalId` again is safe (`duplicate: true`). |
 | 422 `{error, unknown: [ids]}` | Dishes TableFlow does not know. Nothing stored. Keep the order and retry after the menu is fixed. |
+| 422 `{error}` | The order breaks a rule (for example a bad quantity). Nothing stored or logged. |
+| 429 | More than 60 new orders in 10 minutes with one key. Keep the order and try again in a few minutes. Repeats of a known order do not count, and the website pull (b) has no limit. |
 | 400 | Malformed. 401: wrong or revoked key. |
 
 Integration keys: a manager makes one in Settings > Online orders > Connections. It is shown once and stored
