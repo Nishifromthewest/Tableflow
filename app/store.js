@@ -7,9 +7,11 @@
 // - "local": no server (single tablet, demo). Events are applied and saved on the device only.
 import * as C from './core.js';
 
+// Storage prefix. Demo pages of several restaurants can share one web address, so each demo keeps its own data.
+const NS = 'tf.' + (globalThis.TF_DEMO_ID ? globalThis.TF_DEMO_ID + '.' : '');
 const LS = {
-  get: (k, d) => { try { const v = localStorage.getItem('tf.' + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
-  set: (k, v) => { try { localStorage.setItem('tf.' + k, JSON.stringify(v)); return true; } catch (e) { console.error('Storage full?', e); return false; } },
+  get: (k, d) => { try { const v = localStorage.getItem(NS + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
+  set: (k, v) => { try { localStorage.setItem(NS + k, JSON.stringify(v)); return true; } catch (e) { console.error('Storage full?', e); return false; } },
 };
 export { LS };
 
@@ -288,7 +290,7 @@ export class Store {
   setKey(k) { this.key = k; LS.set('key', k); LS.set('deviceLinked', false); }
 
   resetDevice() {
-    for (const k of Object.keys(localStorage)) if (k.startsWith('tf.') && k !== 'tf.device') localStorage.removeItem(k);
+    for (const k of Object.keys(localStorage)) if (k.startsWith(NS) && k !== NS + 'device') localStorage.removeItem(k);
     location.reload();
   }
 }

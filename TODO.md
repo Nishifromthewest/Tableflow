@@ -144,6 +144,7 @@ Last update: 5 Dec 2026 (v0.3.0, Satoshi, overnight sprint: see docs/platform-au
 
 ## Phase 6: After the MVP (P1 / P2)
 
+- [x] Demo builder for any restaurant's menu, with the data outside the repository (`demo/build.py <folder>`, 24 Dec 2026)
 - [ ] Cloud back office: menu editor, reports across days, several locations (P1)
 - [ ] Inventory: ingredient tracking, recipe costing, stock alerts (P1)
 - [ ] QR ordering and pay-at-table (P1)

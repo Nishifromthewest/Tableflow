@@ -28,6 +28,8 @@ Without the server you can also open `app/` from any static host. In that mode o
 
 Single-file web demo: `python3 demo/build.py` writes `demo/tableflow-demo.html` with a sample service on NANI's real menu (`demo/menu-nani.json`). Manager PIN 9999.
 
+Demo for one restaurant: `python3 demo/build.py <folder>` reads `restaurant.json` and `menu.json` from a folder outside this repository and writes `noren-os-demo.html` there. Never put a real restaurant's data in the repository. Check it with `NODE_PATH=$(npm root -g) node test/e2e/demo.mjs <demo.html>`.
+
 ## What works
 - **Floor plan:** zones, table states (free, in use, food ready, reserved), covers, move table, takeaway orders.
 - **Ordering:**
