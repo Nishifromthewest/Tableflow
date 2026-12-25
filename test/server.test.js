@@ -700,3 +700,96 @@ test('five printers: food, drinks, terrace bar, front-of-house copy, pickup slip
   const down = (await call('/api/printers', { key: K })).body.printers.find((p) => p.id === 'kitchen-1');
   assert.equal(down.ok, false); assert.match(down.error, /refused/);
 });
+
+// ---------- reservations (v0.8) ----------
+test('reservations: today\'s list on the floor, arrived and left go back to the website, nothing in the event log', async () => {
+  const K = 'resv-key-0123456789'; const dir = tmp();
+  fs.writeFileSync(path.join(dir, 'reservations.json'), JSON.stringify({ url: 'https://site.test/r', key: 'pull-key-0123456789' }));
+  const { serviceDay } = await import('../app/reservations.js');
+  const at = new Date().toISOString();
+  let site = { day: serviceDay(Date.now()), reservations: [
+    { id: 'RS-1', at, until: at, guests: 2, name: 'Lena', tables: ['4'], status: 'ok', note: 'Notenallergie' },
+    { id: 'RS-2', at, until: at, guests: 3, name: 'Tom', tables: [], status: 'wait', note: '' },
+    { id: 'RS-3', at: 'nonsense', guests: 3, status: 'ok' }, null] };
+  const posts = []; let down = false; let code = 200;
+  const fakeFetch = async (u, o = {}) => {
+    if (down) throw new Error('no internet');
+    assert.equal(o.headers.Authorization, 'Bearer pull-key-0123456789');
+    if (o.method === 'POST') { const b = JSON.parse(o.body); posts.push(b); const r = site.reservations.find((x) => x?.id === b.id); if (r) { r.status = b.status; if (b.tables) r.tables = b.tables; } return { ok: true, status: 200 }; }
+    return { ok: code === 200, status: code, json: async () => JSON.parse(JSON.stringify(site)) };
+  };
+  const { app, call } = await start({ dataDir: dir, singleKey: K, onlinePull: false, fetch: fakeFetch });
+  const rs = app.reg.tenants.get('default').reservations;
+  const get = async () => (await call('/api/reservations', { key: K })).body;
+  const say = (body) => call('/api/reservations/status', { key: K, method: 'POST', body });
+  assert.equal((await call('/api/reservations')).status, 401);
+  await rs.tick();
+  assert.deepEqual((await get()).reservations.map((r) => [r.id, r.status]), [['RS-1', 'ok'], ['RS-2', 'wait']]);
+
+  // refused: unknown booking, waiting list, unknown status or table
+  for (const b of [{ id: 'RS-9', status: 'in' }, { id: 'RS-2', status: 'in' }, { id: 'RS-1', status: 'eaten' }, { id: 'RS-1', status: 'in', tableId: 999 }]) assert.equal((await say(b)).status, 400);
+
+  // internet down: seated at another table is shown at once and sent when the line is back
+  down = true;
+  await call('/api/events', { key: K, method: 'POST', body: { events: [ev('order.open', { orderId: 'o-res', tableId: 5, covers: 2 })] } });
+  assert.equal((await say({ id: 'RS-1', status: 'in', tableId: 5, orderId: 'o-res' })).status, 200);
+  await rs.tick();
+  let v = await get();
+  assert.deepEqual([v.reservations[0].status, v.reservations[0].tables, v.error], ['in', ['5'], 'no internet']);
+  assert.equal(posts.length, 0);
+  down = false; await rs.tick();
+  assert.deepEqual(posts, [{ id: 'RS-1', status: 'in', tables: ['5'] }]);
+  assert.equal((await get()).error, null);
+
+  // opened by mistake and cancelled: the party is expected again
+  const ana = (await call('/api/login', { key: K, method: 'POST', body: { pin: '1111' } })).body.token;
+  await call('/api/events', { key: K, method: 'POST', body: { events: [ev('order.cancel', { orderId: 'o-res', auth: { staff: ana } })] } });
+  await rs.tick();
+  assert.deepEqual(posts.slice(1), [{ id: 'RS-1', status: 'ok' }]);
+  // seated by a tablet whose order has not arrived yet: nothing is assumed. Then it comes, and it ends.
+  await say({ id: 'RS-1', status: 'in', tableId: 5, orderId: 'o-res2' }); await rs.tick(); await rs.tick();
+  assert.deepEqual(posts.slice(2), [{ id: 'RS-1', status: 'in' }]);
+  await call('/api/events', { key: K, method: 'POST', body: { events: [ev('order.open', { orderId: 'o-res2', tableId: 5, covers: 2 })] } });
+  await rs.tick();
+  app.reg.tenants.get('default').state.orders['o-res2'].status = 'paid';
+  await rs.tick(); await rs.tick();
+  assert.deepEqual(posts.slice(3), [{ id: 'RS-1', status: 'done' }]);
+
+  // names and notes stay out of the log and the backup
+  const log = path.join(dir, 'events.jsonl');
+  assert.ok(!fs.readFileSync(log, 'utf8').match(/Lena|Noten/));
+  const { backup } = await import('../server/backup.js');
+  const b = backup(dir, tmp());
+  assert.ok(!fs.existsSync(path.join(b.dir, 'reservations-today.json')));
+  // yesterday's list is not shown; switched off on the website empties it
+  site.day = '2020-01-01'; await rs.tick();
+  assert.deepEqual((await get()).reservations, []);
+  assert.ok(!fs.readFileSync(path.join(dir, 'reservations-today.json'), 'utf8').includes('Lena'));
+  code = 404; await rs.tick(); assert.equal((await get()).error, null);
+});
+
+test('reservations: off without a settings file, and the settings are checked', async () => {
+  const K = 'resv-key-0123456789';
+  const { call } = await start({ dataDir: tmp(), singleKey: K, onlinePull: false });
+  assert.deepEqual((await call('/api/reservations', { key: K })).body, { on: false, reservations: [] });
+  assert.equal((await call('/api/reservations/status', { key: K, method: 'POST', body: { id: 'x', status: 'in' } })).status, 404);
+  const { readReservationsConfig } = await import('../server/reservations.js');
+  const d = tmp(); const put = (c) => fs.writeFileSync(path.join(d, 'reservations.json'), JSON.stringify(c));
+  put({ url: 'http://site.test/r', key: 'pull-key-0123456789' }); assert.throws(() => readReservationsConfig(d), /https/);
+  put({ url: 'https://site.test/r', key: 'short' }); assert.throws(() => readReservationsConfig(d), /too short/);
+});
+
+test('reservations on the floor plan: service day, soon, late', async () => {
+  const R = await import('../app/reservations.js');
+  assert.equal(R.serviceDay(Date.parse('2026-12-26T02:00:00+01:00')), '2026-12-25');
+  assert.equal(R.serviceDay(Date.parse('2026-12-26T05:30:00+01:00')), '2026-12-26');
+  const now = Date.parse('2026-12-26T18:00:00+01:00');
+  const r = (id, time, o = {}) => ({ id, at: `2026-12-26T${time}:00+01:00`, guests: 2, tables: ['4'], status: 'ok', ...o });
+  const list = [r('late', '17:00'), r('b', '19:15'), r('c', '21:00'), r('w', '18:30', { status: 'wait' }), r('x', '18:10', { tables: ['14'] })];
+  assert.equal(R.nextAt(list, 4, now).id, 'b'); // a party an hour late no longer holds the table
+  assert.ok(R.isSoon(R.nextAt(list, 4, now), now));
+  assert.ok(!R.isSoon(r('c', '21:00'), now));
+  assert.equal(R.nextAt(list, 1, now), null);
+  assert.deepEqual(R.counts(list), { due: 4, guests: 8, waiting: 1 });
+  assert.deepEqual(R.current({ day: '2026-12-25', reservations: list }, now), []);
+});

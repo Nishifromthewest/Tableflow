@@ -4,9 +4,11 @@
 // Starts its own server on a free port with a temporary data folder. Prints PASS/FAIL per step.
 import { createRequire } from 'node:module';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { createApp } from '../../server/app.js';
+import { serviceDay } from '../../app/reservations.js';
 
 // Playwright is not a project dependency: it is found through NODE_PATH (e.g. NODE_PATH=$(npm root -g)).
 const { chromium } = createRequire(import.meta.url)('playwright');
@@ -19,6 +21,18 @@ if (PILOT) {
   cfg.pilotMode = 'kds-only';
   fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify(cfg));
 }
+// A stand-in for the restaurant's website with two bookings of today (docs/reservations.md).
+const at = (min) => new Date(Date.now() + min * 60e3).toISOString();
+const bookings = [{ id: 'RS-E2E-1', at: at(20), until: at(140), guests: 3, name: 'Lena', tables: ['8'], status: 'ok', note: 'Notenallergie' },
+  { id: 'RS-E2E-2', at: at(40), until: at(160), guests: 2, name: 'Tom', tables: [], status: 'ok', note: '' }];
+const site = http.createServer((req, res) => {
+  let b = ''; req.on('data', (c) => { b += c; }).on('end', () => {
+    if (req.method === 'POST') { const x = JSON.parse(b); const r = bookings.find((y) => y.id === x.id); r.status = x.status; if (x.tables) r.tables = x.tables; }
+    res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ day: serviceDay(Date.now()), reservations: bookings }));
+  });
+});
+await new Promise((r) => site.listen(0, '127.0.0.1', r));
+fs.writeFileSync(path.join(dir, 'reservations.json'), JSON.stringify({ url: `http://127.0.0.1:${site.address().port}/r`, key: 'e2e-site-key-0123456789' }));
 const app = createApp({ dataDir: dir, singleKey: KEY, log: { log() {}, error: console.error } });
 await new Promise((r) => app.server.listen(0, '127.0.0.1', r));
 const URL0 = `http://127.0.0.1:${app.server.address().port}/`;
@@ -38,6 +52,7 @@ pos.on('pageerror', (e) => { errors.push(e.message); if (process.env.DEBUG) cons
 pos.on('console', (m) => { if (m.type() === 'error' && !/fonts|favicon|Failed to load resource/.test(m.text())) errors.push(m.text()); });
 const shot = (p, n) => p.screenshot({ path: path.join(dir, n + '.png') });
 const pin = async (p, digits) => { for (const d of digits) await p.click(`#lock [data-k="${d}"], #modal-card [data-k="${d}"]`); };
+const until = async (fn, what) => { for (let i = 0; i < 100; i++) { if (fn()) return; await new Promise((r) => setTimeout(r, 200)); } throw new Error('timeout: ' + what); };
 const act = (p, a, extra = '') => p.click(`[data-act="${a}"]${extra}`);
 const text = (p) => p.textContent('body');
 const addItem = async (p, cat, id) => { await act(p, 'cat', `[data-id="${cat}"]`); await act(p, 'item', `[data-id="${id}"]`); };
@@ -272,6 +287,31 @@ if (!PILOT) {
     await kds.waitForFunction(() => !document.querySelector('.ticket'));
   });
 }
+await step('bookings: on the floor plan, seated with the guests filled in, website hears it, also after Wi-Fi was down', async () => {
+  if (await pos.$('#lock.open')) await pin(pos, '1111');
+  await act(pos, 'tab', '[data-tab="floor"]');
+  await pos.waitForFunction(() => /Lena · 3/.test(document.querySelector('.tcard.reserved[data-id="8"]')?.textContent || ''));
+  await act(pos, 'table', '[data-id="8"]');
+  await shot(pos, PILOT ? 'pilot-bookings-floor' : 'bookings-floor');
+  if (!(await pos.textContent('aside')).includes('Notenallergie')) throw new Error('note not shown');
+  await act(pos, 'booking-seat-here');
+  await pos.waitForFunction(() => document.body.textContent.includes('3 covers'));
+  await until(() => bookings[0].status === 'in', 'website told');
+  // no table yet: pick one on the floor, without network
+  await ctx.setOffline(true);
+  await act(pos, 'tab', '[data-tab="floor"]');
+  await act(pos, 'bookings');
+  await shot(pos, PILOT ? 'pilot-bookings-list' : 'bookings-list');
+  await pos.click('[data-act="booking-seat"][data-id="RS-E2E-2"]');
+  await pos.waitForFunction(() => document.body.textContent.includes('Tap a free table for'));
+  await act(pos, 'table', '[data-id="6"]');
+  await act(pos, 'booking-seat-here');
+  await pos.waitForFunction(() => document.body.textContent.includes('2 covers'));
+  if (bookings[1].status !== 'ok') throw new Error('sent while offline?');
+  await ctx.setOffline(false);
+  await until(() => bookings[1].status === 'in' && bookings[1].tables[0] === '6', 'website told after the network came back');
+  if (await pos.evaluate(() => JSON.stringify(localStorage.getItem('tf.base')).includes('Notenallergie'))) throw new Error('note in the event state');
+});
 await step('website order: comes in with an integration key and shows on the kitchen screen live', async () => {
   const { integrationKey } = app.reg.tenants.get('default').createIntegration('website', 'sam');
   const order = { source: 'web', externalId: 'ORD-E2E-1', createdAt: new Date().toISOString(), type: 'takeaway', customer: { name: 'Lena' },
@@ -283,7 +323,7 @@ await step('website order: comes in with an integration key and shows on the kit
 });
 await shot(pos, PILOT ? 'pilot-pos' : 'pos');
 await step('no errors in the browser console', async () => { if (errors.length) throw new Error(errors.join(' | ')); });
-await browser.close(); await app.close();
+await browser.close(); await app.close(); site.close();
 const failed = results.filter((r) => r[0] === 'FAIL');
 console.log(`\n${results.length - failed.length}/${results.length} passed (screenshots in ${dir})`);
 process.exit(failed.length ? 1 : 0);
