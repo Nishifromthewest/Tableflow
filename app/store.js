@@ -24,6 +24,7 @@ export class Store {
     this.online = false;
     this.lastError = null;
     this.sending = false;
+    this.failed = 0; // sends that failed in a row
     this.key = LS.get('key', '');
     this.needsKey = false;
     this.resv = LS.get('resv', null); // today's bookings, a copy (also there when Wi-Fi is down)
@@ -162,6 +163,7 @@ export class Store {
       if (r.status === 401 || r.status === 403) { this.lastError = (await r.json().catch(() => ({}))).error || 'This tablet\'s key was refused: link it again in Settings'; this.authProblem = true; this.emitChange({}); return; }
       if (!r.ok) throw new Error('Server answered ' + r.status);
       const res = await r.json();
+      this.failed = 0;
       for (const rej of res.rejected || []) {
         this.lastError = rej.msg;
         // Refused before it reached the log (bad session, bad shape): it will never come back on the
@@ -176,8 +178,20 @@ export class Store {
       if (!this.online) await this.pull();
     } catch (err) {
       this.online = false; this.emitChange({});
-      setTimeout(() => this.flush(), 3000);
+      this.failed++;
+      this.flushSoon(Math.min(15000, 3000 * this.failed));
     } finally { this.sending = false; }
+  }
+
+  // One waiting retry at a time. Without this, every failed send and every watchdog round started a
+  // chain of its own, and a tablet that was offline for a while kept asking more and more often.
+  flushSoon(ms) {
+    if (this.flushTimer) return;
+    this.flushTimer = setTimeout(() => { this.flushTimer = null; this.flush(); }, ms);
+  }
+  connectSoon(ms) {
+    if (this.connectTimer) return;
+    this.connectTimer = setTimeout(() => this.connect(), ms);
   }
 
   async pull() {
@@ -195,6 +209,7 @@ export class Store {
   }
 
   connect() {
+    clearTimeout(this.connectTimer); this.connectTimer = null;
     if (this.es) this.es.close();
     const url = 'api/stream' + (this.key ? '?key=' + encodeURIComponent(this.key) : '');
     const es = new EventSource(url);
@@ -219,16 +234,17 @@ export class Store {
     });
     es.onmessage = (m) => this.onEvents(JSON.parse(m.data));
     es.onerror = () => {
+      if (this.es !== es) return; // an older stream that was replaced
       this.online = false; this.emitChange({});
       // Browsers give up on some network errors: start a fresh stream after a pause.
-      if (es.readyState === EventSource.CLOSED) setTimeout(() => this.connect(), 3000);
+      if (es.readyState === EventSource.CLOSED) this.connectSoon(3000);
     };
     if (!this.watchdog) {
       this.watchdog = setInterval(() => {
         // Not online: start a fresh stream. A stream can look open after the network came back while
         // it is dead (seen on Chrome after Wi-Fi drops), so do not trust readyState alone.
         if (this.mode === 'server' && !this.online) this.connect();
-        if (this.outbox.length) this.flush();
+        if (this.outbox.length && !this.flushTimer) this.flush();
         if (this.online && this.resvOut.length) this.flushReservations().catch(() => {});
       }, 8000);
     }

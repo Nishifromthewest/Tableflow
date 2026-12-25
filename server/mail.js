@@ -91,7 +91,13 @@ export function startStockMail(t, cfg, { log = console, now = () => Date.now(), 
     const p = Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(ms).map((x) => [x.type, x.value]));
     return { date: `${p.year}-${p.month}-${p.day}`, time: `${p.hour}:${p.minute}` };
   };
+  let sending = false; // a slow mail server must not make the next round send the same mail again
   async function tick(force = false) {
+    if (sending) return { sent: false, busy: true };
+    sending = true;
+    try { return await round(force); } finally { sending = false; }
+  }
+  async function round(force) {
     const ms = now(); const { date, time } = local(ms);
     if (!force && (st.lastDate === date || time < cfg.at || (st.retryAfter && ms < st.retryAfter))) return { sent: false };
     const m = stockMail(t.config, t.state, new Date(ms).toISOString());
@@ -106,6 +112,6 @@ export function startStockMail(t, cfg, { log = console, now = () => Date.now(), 
       return { sent: false, error: err.message };
     }
   }
-  const timer = autoStart ? setInterval(tick, 60000) : null;
+  const timer = autoStart ? setInterval(() => tick(), 60000) : null;
   return { tick, status: () => ({ to: cfg.to, at: cfg.at, lastSentAt: st.lastSentAt || null, lastError: st.lastError || null }), stop: () => timer && clearInterval(timer) };
 }

@@ -8,7 +8,7 @@ An offline-first restaurant POS, kitchen display and day-report system for table
 ```
 TF_KEY=<long random key> node server/server.js     # then open http://<server-ip>:8080/?key=<key> once on every tablet
 TF_ALLOW_OPEN=1 node server/server.js              # test on your own computer only (no key)
-npm test                                           # 58 tests: core rules + the server over real HTTP
+npm test                                           # 61 tests: core rules, the server over real HTTP, tablet sync
 NODE_PATH=$(npm root -g) node test/e2e/browser.mjs [pilot]   # browser run (needs Playwright + Chromium)
 ```
 Demo PINs: Ana 1111, Marc 2222, Sam (manager) 9999, Kitchen 0000. Change them before any real use:
@@ -49,7 +49,7 @@ Single-file web demo: `python3 demo/build.py` writes `demo/tableflow-demo.html` 
 - **VAT:** menu prices include VAT. VAT is set per item class (food, soft, alcohol) and per order type (dine-in, takeaway), and the receipt shows the VAT breakdown.
 - **Receipts:** sequential per device, with a SHA-256 hash chain (tamper-evident) and verification in the report.
 - **Security:**
-  - The server checks PINs, with a lockout after 5 wrong tries.
+  - The server checks PINs, with a lockout after 5 wrong tries in a row or 20 in 15 minutes.
   - Tablets never receive PINs.
   - Payments, voids of sent items, refunds, clocking, drawers and the day close need a PIN session that the server checked.
   - Roles are checked in the shared reducer on every device.

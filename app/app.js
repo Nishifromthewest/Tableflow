@@ -39,13 +39,60 @@ function toast(msg, kind = '') {
   $('toasts').appendChild(t); setTimeout(() => t.remove(), kind === 'err' ? 5000 : 2500);
 }
 let modalState = null;
-function openModal(render, state = {}, wide = false) {
-  modalState = { render, ...state };
-  $('modal-card').className = 'modal-card' + (wide ? ' wide' : '');
-  $('modal').classList.add('open'); renderModal();
+
+// ---------- keyboard and screen readers ----------
+// Every change redraws the screen, which would throw away the focus (and what is being typed) each
+// time. So a redraw remembers both and puts them back.
+const actKey = (el) => (el.id ? '#' + el.id : el.dataset?.act ? JSON.stringify({ ...el.dataset }) : null);
+const byKey = (root, key) => (!key ? null : key[0] === '#' ? $(key.slice(1)) : [...root.querySelectorAll('[data-act]')].find((x) => actKey(x) === key));
+function draw(root, html) {
+  const at = root.contains(document.activeElement) && document.activeElement !== root ? document.activeElement : null;
+  const key = at && actKey(at); const act0 = at?.dataset?.act;
+  const nth = act0 ? [...root.querySelectorAll(`[data-act="${act0}"]`)].indexOf(at) : -1;
+  const caret = at && /^(text|password)$/.test(at.type) ? [at.selectionStart, at.selectionEnd] : null;
+  const typed = [...root.querySelectorAll('input[id]')].map((i) => [i.id, i.defaultValue, i.value, i.defaultChecked, i.checked]);
+  root.innerHTML = html;
+  for (const [id, was, value, wasOn, on] of typed) { // typed but not stored yet: keep it
+    const i = $(id); if (!i || !root.contains(i)) continue;
+    if (i.defaultValue === was && value !== was) i.value = value;
+    if (i.defaultChecked === wasOn) i.checked = on;
+  }
+  for (const b of root.querySelectorAll('button[data-act]')) if (TOGGLES.has(b.dataset.act)) b.setAttribute('aria-pressed', /\b(on|active|selected)\b/.test(b.className) ? 'true' : 'false');
+  if (!at) return;
+  const same = act0 ? [...root.querySelectorAll(`[data-act="${act0}"]`)] : [];
+  const usable = (x) => x && !x.disabled;
+  const next = [byKey(root, key), same[Math.min(nth, same.length - 1)]].find(usable) || root; // a finished ticket is gone: take the next one
+  next.focus({ preventScroll: true });
+  if (caret && next.id === at.id) next.setSelectionRange(...caret);
 }
-function renderModal() { if (modalState) $('modal-card').innerHTML = modalState.render(modalState); }
-function closeModal() { modalState = null; $('modal').classList.remove('open'); $('modal-card').innerHTML = ''; }
+const TOGGLES = new Set(['table', 'open-order', 'cat', 'menu-cat', 'kds-station', 'mod', 'mi-al', 'toggle-86', 'pay-mode', 'pay-method', 'pay-tip', 'pay-seat', 'act-kind']);
+// What lies behind a dialog or the lock screen cannot be reached with the keyboard.
+function setBehind() {
+  const locked = $('lock').classList.contains('open');
+  for (const el of [document.querySelector('.topbar'), $('alerts'), $('main')]) el.inert = locked || !!modalState;
+}
+const ONE_KEY = { C: 'Clear', '⌫': 'Delete the last digit' };
+const pinPad = (act0, len) => `<div class="pin-dots" role="img" aria-label="${len} digits entered">${Array.from({ length: Math.max(...pinLengths()) }, (_, i) => `<i class="${len > i ? 'f' : ''}"></i>`).join('')}</div>
+    <div class="pinpad">${[1, 2, 3, 4, 5, 6, 7, 8, 9, 'C', 0, '⌫'].map((k) => `<button data-act="${act0}" data-k="${k}"${ONE_KEY[k] ? ` aria-label="${ONE_KEY[k]}"` : ''}>${k}</button>`).join('')}</div>`;
+
+function openModal(render, state = {}, wide = false) {
+  const back = modalState ? modalState.back : actKey(document.activeElement);
+  modalState = { render, ...state, back };
+  $('modal-card').innerHTML = ''; // a new dialog never takes over what was typed in the last one
+  $('modal-card').className = 'modal-card' + (wide ? ' wide' : '');
+  $('modal').classList.add('open'); renderModal(); setBehind();
+  $('modal-card').focus({ preventScroll: true });
+}
+function renderModal() {
+  if (!modalState) return;
+  draw($('modal-card'), modalState.render(modalState));
+  const h = $('modal-card').querySelector('.modal-title'); if (h) h.id = 'modal-title';
+}
+function closeModal() {
+  const back = modalState?.back;
+  modalState = null; $('modal').classList.remove('open'); $('modal-card').innerHTML = ''; setBehind();
+  if (back) (byKey($('main'), back) || $('main')).focus({ preventScroll: true });
+}
 
 function confirmBox(title, text, okLabel, onOk, danger = false) {
   openModal(() => `<div class="modal-title">${esc(title)}</div><div class="modal-sub">${esc(text)}</div>
@@ -53,7 +100,7 @@ function confirmBox(title, text, okLabel, onOk, danger = false) {
 }
 function promptBox(title, label, { value = '', type = 'text', okLabel = 'OK', onOk, inputmode = '' }) {
   openModal(() => `<div class="modal-title">${esc(title)}</div><div class="modal-sub">${esc(label)}</div>
-    <input id="prompt-in" type="${type}" value="${esc(value)}" ${inputmode ? `inputmode="${inputmode}"` : ''} autocomplete="off">
+    <input id="prompt-in" aria-label="${esc(label)}" type="${type}" value="${esc(value)}" ${inputmode ? `inputmode="${inputmode}"` : ''} autocomplete="off">
     <div class="row" style="margin-top:12px"><button class="btn grow" data-act="modal-close">Cancel</button><button class="btn grow primary" data-act="prompt-ok">${esc(okLabel)}</button></div>`, { onOk });
   setTimeout(() => $('prompt-in')?.focus(), 50);
 }
@@ -102,8 +149,7 @@ function requireManager(reason, then) {
 }
 function pinModal(title, onOk, staffId = null, check = null) {
   openModal((m) => `<div class="modal-title">${esc(title)}</div><div class="modal-sub">Enter PIN</div>
-    <div class="pin-dots">${Array.from({ length: Math.max(...pinLengths()) }, (_, i) => `<i class="${m.pin.length > i ? 'f' : ''}"></i>`).join('')}</div>
-    <div class="pinpad" style="margin-top:16px">${[1, 2, 3, 4, 5, 6, 7, 8, 9, 'C', 0, '⌫'].map((k) => `<button data-act="mpin" data-k="${k}">${k}</button>`).join('')}</div>
+    <div class="col" style="gap:16px">${pinPad('mpin', m.pin.length)}</div>
     <div class="row" style="margin-top:14px"><button class="btn grow" data-act="modal-close">Cancel</button></div>`, { pin: '', onPin: onOk, staffId, check });
 }
 function modalPinKey(k) {
@@ -122,14 +168,14 @@ function modalPinKey(k) {
 let lockPin = '';
 function renderLock() {
   const el = $('lock');
-  if (ui.user || ui.kdsMode) { el.classList.remove('open'); return; }
-  el.classList.add('open');
-  el.innerHTML = `<div class="logo" style="font-size:22px;display:block">noren <em>OS</em></div>
+  const open = !ui.user && !ui.kdsMode;
+  el.classList.toggle('open', open); setBehind();
+  if (!open) { el.innerHTML = ''; return; }
+  draw(el, `<div class="logo" style="font-size:22px;display:block">noren <em>OS</em></div>
     <div class="muted">${esc(cfg().location.name)} · device ${esc(device)}</div>
-    <div class="pin-dots">${Array.from({ length: Math.max(...pinLengths()) }, (_, i) => `<i class="${lockPin.length > i ? 'f' : ''}"></i>`).join('')}</div>
-    <div class="pinpad">${[1, 2, 3, 4, 5, 6, 7, 8, 9, 'C', 0, '⌫'].map((k) => `<button data-act="lpin" data-k="${k}">${k}</button>`).join('')}</div>
+    ${pinPad('lpin', lockPin.length)}
     ${globalThis.TF_DEMO ? '<div class="note" style="max-width:420px;text-align:center">Demo PINs: Ana 1111 · Marc 2222 · Sam (manager) 9999 · Kitchen 0000</div>' : ''}
-    ${pilot() ? '<div class="pilot" style="max-width:420px;text-align:center">Kitchen-screen pilot. Payments, cash and hours stay on the main till.</div>' : cfg().fiscalMode !== 'certified' ? '<div class="dim" style="font-size:12px;max-width:420px;text-align:center">Training mode. Receipts from this system are not valid VAT till receipts.</div>' : ''}`;
+    ${pilot() ? '<div class="pilot" style="max-width:420px;text-align:center">Kitchen-screen pilot. Payments, cash and hours stay on the main till.</div>' : cfg().fiscalMode !== 'certified' ? '<div class="dim" style="font-size:12px;max-width:420px;text-align:center">Training mode. Receipts from this system are not valid VAT till receipts.</div>' : ''}`);
 }
 function lockKey(k) {
   if (pinBusy) return;
@@ -156,12 +202,13 @@ function tabs() {
 }
 function renderTop() {
   const newCount = Object.values(S().tickets).filter((t) => t.status === 'new' && !t.held).length;
-  $('nav').innerHTML = tabs().map(([k, l]) => `<button class="nav-tab ${ui.tab === k ? 'active' : ''}" data-act="tab" data-tab="${k}">${l}${k === 'kitchen' && newCount ? ` <span class="badge">${newCount}</span>` : ''}</button>`).join('');
+  draw($('nav'), tabs().map(([k, l]) => `<button class="nav-tab ${ui.tab === k ? 'active" aria-current="page' : ''}" data-act="tab" data-tab="${k}">${l}${k === 'kitchen' && newCount ? ` <span class="badge">${newCount}<span class="sr-only"> new</span></span>` : ''}</button>`).join(''));
   const sy = $('sync');
   if (store.mode === 'local') { sy.className = 'sync local'; sy.textContent = 'This device only'; }
   else if (store.online && !store.outbox.length) { sy.className = 'sync ok'; sy.textContent = '● Synced'; }
   else { sy.className = 'sync wait'; sy.textContent = store.online ? `Sending ${store.outbox.length}` : `Offline · ${store.outbox.length} waiting`; }
   $('who').textContent = ui.kdsMode ? 'KDS' : (ui.user?.name || '—');
+  $('who').setAttribute('aria-label', ui.kdsMode ? 'Kitchen screen' : `Lock, signed in as ${ui.user?.name || 'nobody'}`);
 }
 
 // ---------- BOOKINGS (from the website, see docs/reservations.md) ----------
@@ -216,16 +263,16 @@ function renderFloor() {
       const next = R.nextAt(resv, t.id, now);
       const nextLine = next ? `<div class="tnext">${hm(next.at)} ${esc(next.name)} · ${next.guests}</div>` : '';
       const dot = { available: 'var(--text3)', ready: 'var(--green)', occupied: 'var(--accent)', reserved: 'var(--purple)' }[status];
-      html += `<div class="tcard ${status} ${ui.tableId === t.id ? 'selected' : ''}" data-act="table" data-id="${t.id}">
-        <div class="tdot" style="background:${dot}"></div><div class="tnum">${t.id}</div>
-        <div class="tinfo">${o ? `${o.covers || '?'}/${t.seats} · ${esc(staffName(o.server))}<br>${mins(o.openedAt)} min · <span class="mono" style="white-space:nowrap">${eur(tot.due)}</span>` : status === 'reserved' ? 'Reserved' : `${t.seats} ${t.seats === 1 ? 'seat' : 'seats'}`}</div>${!o || R.isSoon(next, now) ? nextLine : ''}</div>`;
+      html += `<button type="button" class="tcard ${status} ${ui.tableId === t.id ? 'selected' : ''}" data-act="table" data-id="${t.id}">
+        <div class="tdot" style="background:${dot}"></div><div class="tnum"><span class="sr-only">Table </span>${t.id}<span class="sr-only">, ${{ available: 'free', ready: 'food ready', occupied: 'in use', reserved: 'reserved' }[status]}</span></div>
+        <div class="tinfo">${o ? `${o.covers || '?'}/${t.seats} · ${esc(staffName(o.server))}<br>${mins(o.openedAt)} min · <span class="mono" style="white-space:nowrap">${eur(tot.due)}</span>` : status === 'reserved' ? 'Reserved' : `${t.seats} ${t.seats === 1 ? 'seat' : 'seats'}`}</div>${!o || R.isSoon(next, now) ? nextLine : ''}</button>`;
     }
     html += '</div>';
   }
   if (takeaways.length) {
     html += '<div class="h-label">Takeaway</div><div class="tables">';
     for (const o of takeaways) {
-      html += `<div class="tcard occupied ${ui.orderId === o.id && ui.tableId == null ? 'selected' : ''}" data-act="open-order" data-id="${o.id}"><div class="tnum" style="font-size:15px">${o.online ? '<span class="pp">WEB</span> ' : ''}${esc(o.name || 'Takeaway')}</div><div class="tinfo">${o.online?.readyAt ? `ready ${hm(o.online.readyAt)} · ` : ''}${mins(o.openedAt)} min · <span class="mono">${eur(C.orderTotals(c, o).due)}</span></div></div>`;
+      html += `<button type="button" class="tcard occupied ${ui.orderId === o.id && ui.tableId == null ? 'selected' : ''}" data-act="open-order" data-id="${o.id}"><div class="tnum" style="font-size:15px">${o.online ? '<span class="pp">WEB</span> ' : ''}${esc(o.name || 'Takeaway')}</div><div class="tinfo">${o.online?.readyAt ? `ready ${hm(o.online.readyAt)} · ` : ''}${mins(o.openedAt)} min · <span class="mono">${eur(C.orderTotals(c, o).due)}</span></div></button>`;
     }
     html += '</div>';
   }
@@ -245,12 +292,12 @@ function lineHtml(o, l, editable) {
   const c = cfg();
   const course = c.courses[l.course] || (l.course === 0 ? 'Drinks' : 'C' + l.course);
   const tools = editable && l.status === 'pending' ? `<div class="line-tools">
-      <button class="mini" data-act="qty" data-line="${l.lineId}" data-d="-1">−</button>
-      <button class="mini" data-act="qty" data-line="${l.lineId}" data-d="1">+</button>
+      <button class="mini" data-act="qty" data-line="${l.lineId}" data-d="-1" aria-label="One less: ${esc(l.name)}">−</button>
+      <button class="mini" data-act="qty" data-line="${l.lineId}" data-d="1" aria-label="One more: ${esc(l.name)}">+</button>
       <button class="mini ${l.seat ? 'on' : ''}" data-act="seat" data-line="${l.lineId}">Seat ${l.seat || '–'}</button>
       <button class="mini" data-act="course" data-line="${l.lineId}">${esc(course)}</button>
       <button class="mini ${l.note ? 'on' : ''}" data-act="note" data-line="${l.lineId}">Note</button></div>`
-    : editable && l.status === 'sent' && !(l.paidQty > 0) ? `<div class="line-tools"><button class="mini" data-act="void" data-line="${l.lineId}">Void</button></div>` : '';
+    : editable && l.status === 'sent' && !(l.paidQty > 0) ? `<div class="line-tools"><button class="mini" data-act="void" data-line="${l.lineId}" aria-label="Void ${esc(l.name)}">Void</button></div>` : '';
   return `<div class="line ${l.status}"><span class="q">${l.qty}×</span><div class="n"><div class="nm">${esc(l.name)}</div>
     ${l.mods ? `<div class="md">${esc(l.mods)}</div>` : ''}${l.note ? `<div class="md" style="color:var(--orange)">! ${esc(l.note)}</div>` : ''}
     <div class="md dim">${l.status === 'pending' ? 'Not sent' : l.status === 'void' ? 'Void' : 'Sent'}${l.seat ? ' · seat ' + l.seat : ''} · ${esc(course)}${l.paidQty ? ` · ${l.paidQty} paid` : ''}</div>${tools}</div>
@@ -345,9 +392,9 @@ function openModifiers(item) {
     const price = (item.price + C.modsPrice(menu, m.sel)) * m.qty;
     return `<div class="modal-title">${esc(item.name)}</div><div class="modal-sub">${eur(item.price)} · ${esc(cfg().stations[item.station] || item.station)}${item.allergens?.length ? ` · contains ${esc(allergenText(item))}` : ''}</div>
       ${groupHtml(item.groups, m.sel, '')}
-      <div class="mod-group"><div class="gname">Note for the kitchen</div><input id="mod-note" value="${esc(m.note)}" placeholder="e.g. no sesame, allergy" autocomplete="off"></div>
+      <div class="mod-group"><label class="gname" for="mod-note" style="display:block">Note for the kitchen</label><input id="mod-note" value="${esc(m.note)}" placeholder="e.g. no sesame, allergy" autocomplete="off"></div>
       <div class="errors">${esc(errs[0] || '')}</div>
-      <div class="row"><button class="mini" data-act="mqty" data-d="-1" style="height:48px;width:48px">−</button><span class="mono" style="min-width:30px;text-align:center">${m.qty}</span><button class="mini" data-act="mqty" data-d="1" style="height:48px;width:48px">+</button>
+      <div class="row"><button class="mini" data-act="mqty" data-d="-1" aria-label="One less" style="height:48px;width:48px">−</button><span class="mono" style="min-width:30px;text-align:center">${m.qty}</span><button class="mini" data-act="mqty" data-d="1" aria-label="One more" style="height:48px;width:48px">+</button>
       <button class="btn grow" data-act="modal-close">Cancel</button><button class="btn grow primary" data-act="mod-add" ${errs.length ? 'disabled' : ''}>Add ${eur(price)}</button></div>`;
   }, { item, sel: [], qty: 1, note: '' });
 }
@@ -395,7 +442,7 @@ function renderKitchen() {
         <div style="text-align:right"><div class="tk-meta" style="color:${t.held ? 'var(--text3)' : m >= late ? 'var(--red)' : m >= warn ? 'var(--orange)' : 'var(--text2)'}" data-since="${t.firedAt || t.createdAt}">${t.held ? 'held' : m + ' min'}</div><span class="chip-st">${t.held ? 'wait' : t.status}</span></div></div>
         ${t.online ? `<div class="tk-online"><span class="pp">${t.online.fulfil === 'delivery' ? 'DELIVERY' : 'PICKUP'}</span>${t.online.readyAt ? ` ready <b class="mono">${hm(t.online.readyAt)}</b>` : ''}${t.online.note ? `<div class="nt">! ${esc(t.online.note)}</div>` : ''}${(t.online.warnings || []).map((w) => `<div class="nt">⚠ ${esc(w)}</div>`).join('')}</div>` : ''}
         <div class="tk-body">${t.lines.map((l) => `<div class="tk-line ${l.void ? 'void' : ''}"><b class="mono">${l.qty}×</b> ${esc(l.name)}${l.seat ? ` <span class="dim">· s${l.seat}</span>` : ''}${l.mods ? `<div class="md">${esc(l.mods)}</div>` : ''}${l.note ? `<div class="nt">! ${esc(l.note)}</div>` : ''}</div>`).join('')}</div>
-        <div class="tk-foot" style="display:flex;gap:6px"><button class="bump" style="flex:1" data-act="bump" data-id="${t.id}" ${t.held ? 'disabled' : ''}>${t.held ? 'Waiting for fire' : label[t.status]}</button>${store.mode === 'server' && !t.held ? `<button class="btn sm ghost" title="Print this ticket again" data-act="reprint" data-id="${t.id}">Print</button>` : ''}</div></div>`;
+        <div class="tk-foot" style="display:flex;gap:6px"><button class="bump" style="flex:1" data-act="bump" data-id="${t.id}" aria-label="${t.held ? 'Waiting for fire' : label[t.status]}: ${esc(t.label)}" ${t.held ? 'disabled' : ''}>${t.held ? 'Waiting for fire' : label[t.status]}</button>${store.mode === 'server' && !t.held ? `<button class="btn sm ghost" title="Print this ticket again" aria-label="Print again: ${esc(t.label)}" data-act="reprint" data-id="${t.id}">Print</button>` : ''}</div></div>`;
     }).join('')}</div>` : '<div class="empty">No open tickets</div>'}</div>`;
 }
 
@@ -429,8 +476,8 @@ function renderPay(m) {
   const seats = [...new Set(unpaid.map((l) => l.seat).filter(Boolean))].sort((a, b) => a - b);
   const modes = [['full', 'Full bill'], ['split', 'Split equally'], ...(m.itemsAllowed ? [['items', 'By item'], ...(seats.length ? [['seat', 'By seat']] : [])] : [])];
   let body = '';
-  if (m.mode === 'split') body = `<div class="row" style="justify-content:center;margin:6px 0"><span class="muted">People left to pay</span><button class="mini" data-act="ways" data-d="-1" style="height:44px;width:44px">−</button><b class="mono" style="font-size:20px">${m.ways}</b><button class="mini" data-act="ways" data-d="1" style="height:44px;width:44px">+</button></div>`;
-  if (m.mode === 'items') body = `<div class="col" style="max-height:220px;overflow:auto">${unpaid.map((l) => { const left = l.qty - (l.paidQty || 0); const q = m.pick[l.lineId] || 0; return `<div class="row"><span class="grow">${esc(l.name)} <span class="dim">${esc(l.mods)}</span></span><span class="mono dim">${eur(l.unit)}</span><button class="mini" data-act="pick" data-line="${l.lineId}" data-d="-1">−</button><b class="mono">${q}/${left}</b><button class="mini" data-act="pick" data-line="${l.lineId}" data-d="1">+</button></div>`; }).join('')}</div>`;
+  if (m.mode === 'split') body = `<div class="row" style="justify-content:center;margin:6px 0"><span class="muted">People left to pay</span><button class="mini" data-act="ways" data-d="-1" aria-label="One person less" style="height:44px;width:44px">−</button><b class="mono" style="font-size:20px">${m.ways}</b><button class="mini" data-act="ways" data-d="1" aria-label="One person more" style="height:44px;width:44px">+</button></div>`;
+  if (m.mode === 'items') body = `<div class="col" style="max-height:220px;overflow:auto">${unpaid.map((l) => { const left = l.qty - (l.paidQty || 0); const q = m.pick[l.lineId] || 0; return `<div class="row"><span class="grow">${esc(l.name)} <span class="dim">${esc(l.mods)}</span></span><span class="mono dim">${eur(l.unit)}</span><button class="mini" data-act="pick" data-line="${l.lineId}" data-d="-1" aria-label="One less: ${esc(l.name)}">−</button><b class="mono">${q}/${left}</b><button class="mini" data-act="pick" data-line="${l.lineId}" data-d="1" aria-label="One more: ${esc(l.name)}">+</button></div>`; }).join('')}</div>`;
   if (m.mode === 'seat') body = `<div class="opts">${seats.map((s) => `<button class="opt ${m.seat === s ? 'on' : ''}" data-act="pay-seat" data-seat="${s}">Seat ${s}</button>`).join('')}</div>`;
   const tipOpts = [0, Math.round(amount * 0.05), Math.round(amount * 0.1), (Math.ceil((amount + 1) / 500) * 500) - amount];
   const tendered = C.toCents(m.tendered || 0);
@@ -444,7 +491,7 @@ function renderPay(m) {
     <div class="h-label">Method</div><div class="opts">${[['card', 'Card'], ['cash', 'Cash'], ['qr', 'QR / app']].map(([k, l]) => `<button class="opt ${m.method === k ? 'on' : ''}" data-act="pay-method" data-m="${k}">${l}</button>`).join('')}</div>
     <div class="h-label">Tip</div><div class="opts">${tipOpts.map((v, i) => `<button class="opt ${m.tip === v ? 'on' : ''}" data-act="pay-tip" data-v="${v}">${['None', '5%', '10%', 'Round up'][i]} ${v ? `<span class="pp">${eur(v)}</span>` : ''}</button>`).join('')}<button class="opt" data-act="pay-tip-custom">Other</button></div>
     ${rounding ? `<div class="muted" style="text-align:center">Cash, rounded to 5 cents: <b class="mono">${eur(amount + rounding + m.tip)}</b> (${rounding > 0 ? '+' : ''}${eur(rounding).replace('€ ', '')})</div>` : ''}
-    ${m.method === 'cash' ? `<div class="h-label">Cash given</div><div class="row"><input id="tendered" inputmode="decimal" value="${esc(m.tendered)}" placeholder="0,00">${[2000, 5000, 10000].map((v) => `<button class="btn sm" data-act="tender" data-v="${v}">${eur(v)}</button>`).join('')}</div>
+    ${m.method === 'cash' ? `<div class="h-label">Cash given</div><div class="row"><input id="tendered" aria-label="Cash given" inputmode="decimal" value="${esc(m.tendered)}" placeholder="0,00">${[2000, 5000, 10000].map((v) => `<button class="btn sm" data-act="tender" data-v="${v}">${eur(v)}</button>`).join('')}</div>
       ${tendered ? `<div class="big-amount" style="font-size:22px;color:${change < 0 ? 'var(--red)' : 'var(--green)'}">Change ${eur(Math.max(0, change))}</div>` : ''}` : ''}
     ${m.method === 'card' ? '<div class="note" style="margin-top:10px">Take the payment on the card terminal first, then confirm here. (Terminal link: next phase.)</div>' : ''}
     <label class="row" style="margin-top:12px"><input type="checkbox" style="width:auto" data-act="print-toggle" ${m.printServer ? 'checked' : ''}> <span class="muted">Print receipt on the receipt printer</span></label>
@@ -604,17 +651,17 @@ function renderStock() {
     ${r.items.length ? Object.entries(groups).sort(([a], [b]) => a.localeCompare(b)).map(([sup, list]) => `<div class="card"><div class="h-label">${esc(sup)}</div><table class="t">
       ${list.map((x) => `<tr><td><b>${esc(x.name)}</b> ${badge(x)}<div class="dim" style="font-size:12px">minimum ${String(x.min).replace('.', ',')} ${esc(x.unit)}${byGroup && x.supplier ? ` · ${esc(x.supplier)}` : ''}${x.countedAt ? ` · counted ${new Date(x.countedAt).toLocaleDateString('nl-BE')} ${hm(x.countedAt)} by ${esc(staffName(x.countedBy))}` : ''}</div></td>
         <td class="n mono" style="font-size:18px">${x.qty == null ? '—' : String(x.qty).replace('.', ',')} <span class="dim" style="font-size:12px">${esc(x.unit)}</span></td>
-        <td class="n" style="white-space:nowrap"><button class="btn sm" data-act="stock-count" data-id="${esc(x.id)}">Count</button>${isManager() ? ` <button class="btn sm ghost" data-act="stock-edit" data-id="${esc(x.id)}">Edit</button>` : ''}</td></tr>`).join('')}</table></div>`).join('')
+        <td class="n" style="white-space:nowrap"><button class="btn sm" data-act="stock-count" data-id="${esc(x.id)}" aria-label="Count ${esc(x.name)}">Count</button>${isManager() ? ` <button class="btn sm ghost" data-act="stock-edit" data-id="${esc(x.id)}" aria-label="Edit ${esc(x.name)}">Edit</button>` : ''}</td></tr>`).join('')}</table></div>`).join('')
       : `<div class="empty">No stock items yet.${isManager() ? ' Add the products you want to keep an eye on, with a minimum.' : ' A manager adds them.'}</div>`}</div>`;
 }
 function stockItemForm(x, mgr, tok) {
   const isNew = !x;
   openModal(() => `<div class="modal-title">${isNew ? 'New stock item' : 'Edit ' + esc(x.name)}</div>
-    <div class="col"><label class="muted">Name</label><input id="si-name" value="${esc(x?.name || '')}" maxlength="60">
-    <div class="row"><div class="grow"><label class="muted">Unit</label><input id="si-unit" value="${esc(x?.unit || '')}" placeholder="kg, pak, fles" maxlength="12"></div>
-      <div class="grow"><label class="muted">Minimum</label><input id="si-min" inputmode="decimal" value="${x?.min ?? ''}"></div></div>
-    <label class="muted">Supplier</label><input id="si-sup" value="${esc(x?.supplier || '')}" maxlength="60">
-    <label class="muted">Group (where it is counted, e.g. Vis, Drank)</label><input id="si-group" value="${esc(x?.group || '')}" maxlength="30">
+    <div class="col"><label class="muted" for="si-name">Name</label><input id="si-name" value="${esc(x?.name || '')}" maxlength="60">
+    <div class="row"><div class="grow"><label class="muted" for="si-unit">Unit</label><input id="si-unit" value="${esc(x?.unit || '')}" placeholder="kg, pak, fles" maxlength="12"></div>
+      <div class="grow"><label class="muted" for="si-min">Minimum</label><input id="si-min" inputmode="decimal" value="${x?.min ?? ''}"></div></div>
+    <label class="muted" for="si-sup">Supplier</label><input id="si-sup" value="${esc(x?.supplier || '')}" maxlength="60">
+    <label class="muted" for="si-group">Group (where it is counted, e.g. Vis, Drank)</label><input id="si-group" value="${esc(x?.group || '')}" maxlength="30">
     ${isNew ? '' : `<label class="row"><input type="checkbox" style="width:auto" id="si-hide" ${x.hidden ? 'checked' : ''}> <span>Not used any more (hide)</span></label>`}</div>
     <div class="row" style="margin-top:14px"><button class="btn grow" data-act="modal-close">Cancel</button><button class="btn primary grow" data-act="stock-save">Save</button></div>`, { id: x?.id || null, mgr, tok });
 }
@@ -750,7 +797,7 @@ function renderSettings() {
   const c = cfg(); const s = S();
   const errs = (s.errors || []).slice(-5).reverse();
   return `<div class="pane"><div class="grid2"><div class="card"><div class="h-label">This device</div>
-      <div class="col"><label class="muted">Device name (used in receipt numbers)</label><div class="row"><input id="dev-name" value="${esc(device)}" maxlength="8"><button class="btn sm" data-act="dev-rename">Save</button></div>
+      <div class="col"><label class="muted" for="dev-name">Device name (used in receipt numbers)</label><div class="row"><input id="dev-name" value="${esc(device)}" maxlength="8"><button class="btn sm" data-act="dev-rename">Save</button></div>
       <label class="row"><input type="checkbox" style="width:auto" data-act="kds-mode" ${ui.kdsMode ? 'checked' : ''}> <span>Use this device as a kitchen screen (no login, kitchen only)</span></label>
       <div class="muted" style="font-size:12px">Stations shown on the kitchen screen are picked on the Kitchen tab.</div></div></div>
     <div class="card"><div class="h-label">Sync</div>
@@ -826,7 +873,7 @@ function openMenuEditor(tok) {
         <button class="btn sm primary" data-act="menu-new">+ New dish</button></div>
       <div class="cats">${c.menu.categories.map((k) => `<button class="chip ${ui.menuCat === k.id ? 'active' : ''}" data-act="menu-cat" data-id="${esc(k.id)}">${esc(k.name)}</button>`).join('')}</div>
       <div style="max-height:52vh;overflow:auto"><table class="t">${items.map((i) => `<tr><td><b>${esc(i.name)}</b>${i.hidden ? ' <span class="dim">· hidden</span>' : ''}<div class="al">${i.allergens?.length ? esc(allergenText(i)) : (i.allergensChecked ? 'no allergens' : 'allergens not filled in')}</div></td>
-        <td class="n mono">${eur(i.price)}</td><td class="n"><button class="btn sm" data-act="menu-edit" data-id="${esc(i.id)}">Edit</button></td></tr>`).join('') || '<tr><td class="dim">No dishes in this category</td></tr>'}</table></div>
+        <td class="n mono">${eur(i.price)}</td><td class="n"><button class="btn sm" data-act="menu-edit" data-id="${esc(i.id)}" aria-label="Edit ${esc(i.name)}">Edit</button></td></tr>`).join('') || '<tr><td class="dim">No dishes in this category</td></tr>'}</table></div>
       <div class="row" style="margin-top:14px"><button class="btn grow" data-act="modal-close">Close</button></div>`;
   }, {}, true);
 }
@@ -834,13 +881,13 @@ function menuItemForm(item, isNew) {
   const c = cfg();
   const sel = (id, opts, val) => `<select id="${id}">${opts.map(([v, l]) => `<option value="${esc(v)}" ${String(v) === String(val) ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>`;
   openModal((m) => `<div class="modal-title">${isNew ? 'New dish' : esc(item.name)}</div>
-    <div class="col"><label class="muted">Name</label><input id="mi-name" value="${esc(m.name)}" maxlength="80" autocomplete="off">
-    <label class="muted">Price incl. VAT</label><input id="mi-price" inputmode="decimal" value="${esc(m.price)}">
-    ${isNew ? `<div class="row wrap"><div class="col grow"><label class="muted">Category</label>${sel('mi-cat', c.menu.categories.map((k) => [k.id, k.name]), m.cat)}</div>
-      <div class="col grow"><label class="muted">VAT class</label>${sel('mi-vat', Object.keys(c.vat.dinein).filter((k) => !k.startsWith('_')).map((k) => [k, k]), m.vat)}</div>
-      <div class="col grow"><label class="muted">Station</label>${sel('mi-station', Object.entries(c.stations), m.station)}</div>
-      <div class="col grow"><label class="muted">Course</label>${sel('mi-course', Object.entries(c.courses), m.course)}</div></div>` : ''}
-    <label class="muted">Allergens</label><div class="opts">${Object.entries(C.ALLERGENS).map(([k, l]) => `<button class="opt ${m.allergens.includes(k) ? 'on' : ''}" data-act="mi-al" data-k="${k}">${esc(l)}</button>`).join('')}</div>
+    <div class="col"><label class="muted" for="mi-name">Name</label><input id="mi-name" value="${esc(m.name)}" maxlength="80" autocomplete="off">
+    <label class="muted" for="mi-price">Price incl. VAT</label><input id="mi-price" inputmode="decimal" value="${esc(m.price)}">
+    ${isNew ? `<div class="row wrap"><div class="col grow"><label class="muted" for="mi-cat">Category</label>${sel('mi-cat', c.menu.categories.map((k) => [k.id, k.name]), m.cat)}</div>
+      <div class="col grow"><label class="muted" for="mi-vat">VAT class</label>${sel('mi-vat', Object.keys(c.vat.dinein).filter((k) => !k.startsWith('_')).map((k) => [k, k]), m.vat)}</div>
+      <div class="col grow"><label class="muted" for="mi-station">Station</label>${sel('mi-station', Object.entries(c.stations), m.station)}</div>
+      <div class="col grow"><label class="muted" for="mi-course">Course</label>${sel('mi-course', Object.entries(c.courses), m.course)}</div></div>` : ''}
+    <div class="muted" id="al-l">Allergens</div><div class="opts" role="group" aria-labelledby="al-l">${Object.entries(C.ALLERGENS).map(([k, l]) => `<button class="opt ${m.allergens.includes(k) ? 'on' : ''}" data-act="mi-al" data-k="${k}">${esc(l)}</button>`).join('')}</div>
     <label class="row"><input type="checkbox" id="mi-checked" style="width:auto" ${m.checked ? 'checked' : ''}> <span>Allergens checked by the chef</span></label>
     <label class="row"><input type="checkbox" id="mi-hidden" style="width:auto" ${m.hidden ? 'checked' : ''}> <span>Hidden from the menu (not orderable)</span></label></div>
     <div class="row" style="margin-top:14px"><button class="btn grow" data-act="menu-back">Back</button><button class="btn grow primary" data-act="menu-save">Save</button></div>`,
@@ -868,6 +915,7 @@ async function menuSave() {
 
 // ---------- render ----------
 const PANELS = { stock: renderStock, dashboard: renderDashboard, floor: renderFloor, order: renderOrder, kitchen: renderKitchen, reports: renderReports, staff: renderStaff, settings: renderSettings };
+let lastAlerts = '';
 function render() {
   if (!store.config) return;
   if (!tabs().some(([k]) => k === ui.tab)) ui.tab = tabs()[0][0];
@@ -875,8 +923,8 @@ function render() {
   renderTop();
   const scroll = document.querySelector('.pane')?.scrollTop || 0;
   const sideScroll = document.querySelector('.side-body')?.scrollTop || 0;
-  $('main').innerHTML = PANELS[ui.tab]();
-  $('alerts').innerHTML = alertsHtml();
+  draw($('main'), PANELS[ui.tab]());
+  const al = alertsHtml(); if (al !== lastAlerts) { lastAlerts = al; draw($('alerts'), al); } // only when it changed: it is read out
   const p = document.querySelector('.pane'); if (p) p.scrollTop = scroll;
   const sb = document.querySelector('.side-body'); if (sb) sb.scrollTop = sideScroll;
   renderLock();
@@ -1107,10 +1155,10 @@ const A = {
   'set-key': () => promptBox('Server key', 'Only needed if the server was started with TF_KEY', { value: store.key, onOk: (v) => { store.setKey(v.trim()); location.reload(); } }),
   'print-test': async (d) => {
     if (store.mode !== 'server') return toast('Printing to printers needs the server', 'err');
-    try { const r = await fetch('api/print-test', { method: 'POST', headers: store.headers(), body: JSON.stringify({ target: d.t }) }); const j = await r.json(); toast(j.ok === false ? `Printer did not answer: ${j.error}` : j.configured ? (j.backup ? `Printed on backup ${j.backup}` : 'Test sent') : 'No printer set for this: written to the print log', j.configured && j.ok !== false ? 'ok' : 'err'); } catch { toast('Server not reachable', 'err'); }
+    try { const r = await fetch('api/print-test', { method: 'POST', headers: store.headers(), body: JSON.stringify({ target: d.t }) }); const j = await r.json(); toast(j.error && j.configured == null ? j.error : j.ok === false ? `Printer did not answer: ${j.error}` : j.configured ? (j.backup ? `Printed on backup ${j.backup}` : 'Test sent') : 'No printer set for this: written to the print log', j.configured && j.ok !== false ? 'ok' : 'err'); } catch { toast('Server not reachable', 'err'); }
   },
   reprint: async (d) => {
-    try { const r = await fetch('api/print-ticket', { method: 'POST', headers: store.headers(), body: JSON.stringify({ ticketId: d.id }) }); const j = await r.json(); toast(j.configured ? 'Sent to the printer' : 'No printer for this station: written to the print log', j.configured ? 'ok' : 'err'); } catch { toast('Server not reachable', 'err'); }
+    try { const r = await fetch('api/print-ticket', { method: 'POST', headers: store.headers(), body: JSON.stringify({ ticketId: d.id }) }); const j = await r.json(); toast(j.error ? j.error : j.configured ? 'Sent to the printer' : 'No printer for this station: written to the print log', j.configured ? 'ok' : 'err'); } catch { toast('Server not reachable', 'err'); }
   },
   printers: async () => {
     if (store.mode !== 'server') return toast('Printers need the server', 'err');
@@ -1147,10 +1195,15 @@ document.addEventListener('click', (ev) => {
   try { fn(el.dataset, el); } catch (err) { console.error(err); toast(err.message, 'err'); }
 });
 document.addEventListener('input', (ev) => { if (ev.target.id === 'tendered' && modalState) { modalState.tendered = ev.target.value; } });
-document.addEventListener('change', (ev) => { if (ev.target.id === 'tendered' && modalState) renderModal(); });
+document.addEventListener('change', (ev) => { if (ev.target.id === 'tendered' && modalState) setTimeout(renderModal, 0); }); // after the focus moved on
 document.addEventListener('keydown', (ev) => {
-  if (ev.key === 'Enter' && $('prompt-in') && document.activeElement === $('prompt-in')) A['prompt-ok']();
+  if (ev.key === 'Enter' && $('prompt-in') && document.activeElement === $('prompt-in')) { ev.preventDefault(); A['prompt-ok'](); } // or the same Enter also presses the button that gets the focus back
+  if (ev.key === 'Enter' && ev.target.id === 'key-in') $('key-ok').click();
   if (ev.key === 'Escape' && modalState) A['modal-close']();
+  // PIN pads also take a real keyboard.
+  const press = modalState?.onPin ? modalPinKey : !modalState && document.querySelector('#lock.open .pinpad') ? lockKey : null;
+  const k = /^\d$/.test(ev.key) ? ev.key : ev.key === 'Backspace' ? '⌫' : null;
+  if (press && k && !ev.ctrlKey && !ev.metaKey && !ev.altKey) { ev.preventDefault(); press(k); }
 });
 
 // ---------- boot ----------
@@ -1183,7 +1236,7 @@ function keyScreen() {
   document.getElementById('lock').classList.add('open');
   document.getElementById('lock').innerHTML = `<div class="logo" style="font-size:22px;display:block">noren <em>OS</em></div>
     <div class="muted" style="max-width:420px;text-align:center">This tablet is not linked to the restaurant's Noren OS server yet. Enter the server key (ask the manager).</div>
-    <input id="key-in" type="password" autocomplete="off" style="max-width:320px">
+    <input id="key-in" aria-label="Server key" type="password" autocomplete="off" style="max-width:320px">
     <button class="btn primary" id="key-ok">Link this tablet</button>`;
   document.getElementById('key-ok').onclick = () => { const v = document.getElementById('key-in').value.trim(); if (v) { store.setKey(v); location.reload(); } };
 }

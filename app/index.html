@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0f0f0f">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <title>Noren OS</title>
@@ -15,18 +15,18 @@
 <body>
 <header class="topbar">
   <div class="logo">noren <em>OS</em></div>
-  <nav class="nav-tabs" id="nav"></nav>
+  <nav class="nav-tabs" id="nav" aria-label="Screens"></nav>
   <div class="topbar-right">
     <span class="sync" id="sync"></span>
     <span class="clock" id="clock"></span>
     <button class="avatar" id="who" data-act="lock" title="Lock"></button>
   </div>
 </header>
-<div class="alerts" id="alerts"></div>
-<main class="main" id="main"></main>
-<div class="modal-overlay" id="modal"><div class="modal-card" id="modal-card"></div></div>
-<div class="lock" id="lock"></div>
-<div class="toasts" id="toasts"></div>
+<div class="alerts" id="alerts" role="status"></div>
+<main class="main" id="main" tabindex="-1"></main>
+<div class="modal-overlay" id="modal"><div class="modal-card" id="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title" tabindex="-1"></div></div>
+<div class="lock" id="lock" role="region" aria-label="Sign in" tabindex="-1"></div>
+<div class="toasts" id="toasts" role="status"></div>
 <div id="print-area"></div>
 <script type="module" src="app.js"></script>
 </body>

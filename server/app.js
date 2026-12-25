@@ -25,6 +25,16 @@ export const TENANT_ID = /^[a-z0-9-]{1,40}$/;
 export const hashKey = (key) => crypto.createHash('sha256').update(String(key)).digest('hex');
 const readJson = (f, dflt) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return dflt; } };
 
+// Small limiter: at most `max` hits per `windowMs`. full() asks, hit() counts.
+export function limiter(max, windowMs) {
+  let hits = [];
+  const recent = (now) => (hits = hits.filter((t) => t > now - windowMs));
+  return { full: (now = Date.now()) => recent(now).length >= max, hit: (now = Date.now()) => { recent(now).push(now); } };
+}
+const ONLINE_PER_10_MIN = 60; // new orders per integration key
+const PRINTS_PER_MIN = 30;    // test prints and reprints, per restaurant
+const PIN_TRIES = 20;         // wrong PINs per address in 15 minutes, also when a right one comes in between
+
 // ---------- one restaurant ----------
 export function openTenant({ id, dir, configFile, log = console, onDayClosed = null }) {
   fs.mkdirSync(path.join(dir, 'archive'), { recursive: true });
@@ -46,18 +56,24 @@ export function openTenant({ id, dir, configFile, log = console, onDayClosed = n
   const byPin = new Map(); // pinHash -> staff
   for (const st of config.staff || []) byPin.set(st.pinHash || C.pinHash(config, st.pin), st);
   const sessions = new Map(Object.entries(readJson(SESS, {}))); // sha256(token) -> {staff, exp}
-  const fails = new Map(); // ip -> {n, until}
+  const fails = new Map(); // ip -> {n: wrong in a row, until, wrong: [{at, pin}] in the last 15 minutes}
   const saveSessions = () => { const now = Date.now(); for (const [k, v] of sessions) if (v.exp < now) sessions.delete(k); fs.writeFileSync(SESS, JSON.stringify(Object.fromEntries(sessions))); };
   t.login = (pin, ip, now = Date.now()) => {
-    const f = fails.get(ip) || { n: 0, until: 0 };
-    if (f.until > now) return { error: 'Too many wrong PINs. Wait a few minutes.', code: 429 };
+    for (const [k, x] of fails) { x.wrong = x.wrong.filter((w) => w.at > now - 15 * 60e3); if (!x.wrong.length && x.until <= now) fails.delete(k); }
+    const f = fails.get(ip) || { n: 0, until: 0, wrong: [] };
+    if (f.until > now || f.wrong.length >= PIN_TRIES) return { error: 'Too many wrong PINs. Wait a few minutes.', code: 429 };
     const st = typeof pin === 'string' && /^\d{4,8}$/.test(pin) ? byPin.get(C.pinHash(config, pin)) : null;
     if (!st) {
       f.n++; if (f.n >= 5) { f.until = now + 5 * 60e3; f.n = 0; }
+      f.wrong.push({ at: now, pin: String(pin).slice(0, 8) });
       fails.set(ip, f);
       return { error: 'Wrong PIN', code: 401 };
     }
-    fails.delete(ip);
+    // A right PIN clears the "5 in a row", not the total: else someone with a PIN of their own could
+    // keep guessing a manager's. With PINs of mixed length the tablet tries the short lengths first;
+    // those first digits of the right PIN are not wrong tries.
+    f.n = 0;
+    while (f.wrong.length && pin.startsWith(f.wrong.at(-1).pin)) f.wrong.pop();
     const token = crypto.randomBytes(24).toString('base64url');
     sessions.set(hashKey(token), { staff: st.id, exp: now + SESSION_MS });
     saveSessions();
@@ -118,7 +134,8 @@ export function openTenant({ id, dir, configFile, log = console, onDayClosed = n
   };
   // Turn an order in the shared online shape (docs/online-orders.md) into one online.order event.
   // Returns {code, body}. 422 lists menu ids TableFlow does not know, so the sender can hold the order.
-  t.onlineOrder = async (o, via) => {
+  const onlineLimits = new Map(); // integration name -> limiter
+  t.onlineOrder = async (o, via, { limit = false } = {}) => {
     if (!o || typeof o !== 'object') return { code: 400, body: { error: 'Send {order: {...}}' } };
     const source = o.source || 'web';
     if (!C.ONLINE_SOURCES.includes(source)) return { code: 400, body: { error: 'Unknown source' } };
@@ -137,6 +154,16 @@ export function openTenant({ id, dir, configFile, log = console, onDayClosed = n
       readyAt: o.readyAt || null, note: String(o.note || '').slice(0, 500), extTotal: Number.isInteger(o.total) ? o.total : null,
       lines: o.lines.slice(0, 100).map((l) => ({ itemId: l.itemId, qty: l.qty, ...(l.note ? { note: String(l.note).slice(0, 200) } : {}) })),
     };
+    // Ask first. A refused order is tried again by its sender every few seconds: it must not fill the
+    // log and wake every tablet each time.
+    const bad = C.validateEvent(e);
+    if (bad) return { code: 422, body: { error: bad } };
+    try { C.check(config, t.state, e); } catch (err) { return { code: 422, body: { error: err.message } }; }
+    if (limit) {
+      if (!onlineLimits.has(via)) onlineLimits.set(via, limiter(ONLINE_PER_10_MIN, 10 * 60e3));
+      if (onlineLimits.get(via).full()) return { code: 429, body: { error: 'Too many orders in a short time. Keep this one and try again in a few minutes.' } };
+      onlineLimits.get(via).hit();
+    }
     const r = await t.ingest([e], null, { online: true });
     if (r.rejected.length) return { code: 422, body: { error: r.rejected[0].msg } };
     return { code: 200, body: { ok: true, orderId, duplicate: false } };
@@ -345,6 +372,8 @@ export function openTenant({ id, dir, configFile, log = console, onDayClosed = n
     return out.sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0)).slice(0, n);
   };
 
+  t.printLimit = limiter(PRINTS_PER_MIN, 60e3);
+  t.mailLimit = limiter(1, 60e3);
   t.archiveFiles = () => fs.readdirSync(path.join(dir, 'archive')).filter((f) => /^z-\d{5}\.json$/.test(f)).sort();
   t.readArchive = (f) => readJson(path.join(dir, 'archive', f), null);
   return t;
@@ -444,7 +473,7 @@ export function createApp({ dataDir, appDir = path.join(ROOT, 'app'), singleKey 
         if (integration) {
           if (url.pathname !== '/api/online/orders' || req.method !== 'POST') return json(res, 403, { error: 'An integration key can only send online orders' });
           const { order } = await readBody(req, 2e5);
-          const r = await t.onlineOrder(order, integration);
+          const r = await t.onlineOrder(order, integration, { limit: true });
           return json(res, r.code, r.body);
         }
         if (url.pathname === '/api/online/orders') return json(res, 403, { error: 'Use an integration key (Settings, Online orders)' });
@@ -480,7 +509,10 @@ export function createApp({ dataDir, appDir = path.join(ROOT, 'app'), singleKey 
           const preview = stockMail(t.config, t.state, new Date().toISOString());
           if (!t.stockMail) return json(res, 200, { configured: false, preview });
           if (!send) return json(res, 200, { configured: true, ...t.stockMail.status(), preview });
+          if (t.mailLimit.full()) return json(res, 429, { error: 'Just sent. Wait a minute before sending it again.' });
           const r = await t.stockMail.tick(true);
+          if (r.busy) return json(res, 429, { error: 'The mail is being sent right now.' });
+          if (r.sent) t.mailLimit.hit();
           return json(res, r.error ? 502 : 200, { configured: true, ...r, ...t.stockMail.status() });
         }
         if (url.pathname === '/api/activity' && req.method === 'POST') {
@@ -552,6 +584,10 @@ export function createApp({ dataDir, appDir = path.join(ROOT, 'app'), singleKey 
           const list = await Promise.all(Object.values(pc.printers).map(async (p) => ({ ...p, routes: routesOf(p.id), backup: pc.backup[p.id] || null, ...(url.searchParams.get('probe') === '0' ? {} : await probe(p)) })));
           return json(res, 200, { printers: list, routes: pc.routes, zones: pc.zones, problems: checkPrinters(pc, t.config) });
         }
+        if ((url.pathname === '/api/print-test' || url.pathname === '/api/print-ticket') && req.method === 'POST') {
+          if (t.printLimit.full()) return json(res, 429, { error: 'Too many test prints and reprints. Wait a minute.' });
+          t.printLimit.hit();
+        }
         if (url.pathname === '/api/print-test' && req.method === 'POST') {
           // target: a printer id (prints on that printer) or a route (station, receipt, order, pickup).
           const { target } = await readBody(req);
@@ -577,6 +613,8 @@ export function createApp({ dataDir, appDir = path.join(ROOT, 'app'), singleKey 
           if (!t.isManagerSession(token)) return json(res, 403, { error: 'Needs a manager PIN' });
           const r = backup(dataDir, backupDir); return json(res, 200, { ok: true, files: r.files });
         }
+        // Closed days hold every receipt and everyone's hours: a tablet key alone is not enough.
+        if ((url.pathname === '/api/archive' || url.pathname === '/api/reports') && !t.isManagerSession(req.headers['x-tf-session'])) return json(res, 403, { error: 'Needs a manager PIN' });
         if (url.pathname === '/api/archive') {
           const files = t.archiveFiles();
           const f = url.searchParams.get('file');

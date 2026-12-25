@@ -89,8 +89,17 @@ test('tenant isolation: a key only opens its own restaurant', async () => {
   assert.ok((await call('/api/state', { key: B })).body.state.orders.S);
 
   // Archives and reports are per restaurant too.
-  assert.deepEqual((await call('/api/archive', { key: B })).body.files, []);
-  assert.equal((await call('/api/archive?file=../../tenants.json', { key: B })).status, 404);
+  const mgrB = { 'x-tf-session': (await call('/api/login', { key: B, method: 'POST', body: { pin: '9999' } })).body.token };
+  assert.deepEqual((await call('/api/archive', { key: B, headers: mgrB })).body.files, []);
+  assert.equal((await call('/api/archive?file=../../tenants.json', { key: B, headers: mgrB })).status, 404);
+  // Closed days need a manager: not with a key alone, a server's PIN, or another restaurant's manager.
+  const anaB = { 'x-tf-session': (await call('/api/login', { key: B, method: 'POST', body: { pin: '1111' } })).body.token };
+  for (const p of ['/api/archive', '/api/reports']) {
+    assert.equal((await call(p, { key: B })).status, 403);
+    assert.equal((await call(p, { key: B, headers: anaB })).status, 403);
+    assert.equal((await call(p, { key: A, headers: mgrB })).status, 403);
+    assert.equal((await call(p, { key: B, headers: mgrB })).status, 200);
+  }
 });
 
 test('tenant isolation: live stream only carries your own restaurant', async () => {
@@ -120,6 +129,46 @@ test('PINs never reach the tablet; login gives a session; wrong PINs lock out', 
   assert.equal((await call('/api/login', { key: 'nope-nope-nope', method: 'POST', body: { pin: '9999' } })).status, 401);
   for (let i = 0; i < 5; i++) assert.equal((await call('/api/login', { key: K, method: 'POST', body: { pin: '1234' } })).status, 401);
   assert.equal((await call('/api/login', { key: K, method: 'POST', body: { pin: '9999' } })).status, 429, 'locked out after 5 wrong PINs');
+});
+
+test('a PIN of your own does not let you keep guessing another one', async () => {
+  const dir = tmp();
+  const cfg = JSON.parse(JSON.stringify(baseConfig));
+  cfg.staff.push({ id: 'lea', name: 'Lea', role: 'server', pin: '135790' });
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify(cfg));
+  const { app } = await start({ dataDir: dir, singleKey: 'restaurant-key-1' });
+  const t = app.reg.tenants.get('default');
+  const T0 = Date.parse('2026-12-24T18:00:00Z');
+  let wrong = 0; let r;
+  for (let i = 0; i < 40; i++) {
+    r = t.login(String(3000 + i), '10.0.0.5', T0 + i * 1000);
+    if (r.code === 429) break;
+    wrong++;
+    if (i % 4 === 3) t.login('1111', '10.0.0.5', T0 + i * 1000); // their own PIN in between
+  }
+  assert.equal(wrong, 20); assert.equal(r.code, 429);
+  assert.equal(t.login('9999', '10.0.0.5', T0 + 60e3).code, 429);
+  assert.ok(t.login('9999', '10.0.0.6', T0 + 60e3).token, 'another tablet still works');
+  assert.ok(t.login('9999', '10.0.0.5', T0 + 16 * 60e3).token, 'open again after 15 minutes');
+  // Mixed lengths: the tablet tries the first 4 digits of a 6-digit PIN first. Not a wrong try.
+  for (let i = 0; i < 60; i++) { t.login('1357', '10.0.0.7', T0 + i); assert.ok(t.login('135790', '10.0.0.7', T0 + i).token); }
+});
+
+test('limits: orders per integration key, test prints; a refused online order is not logged again and again', async () => {
+  const dir = tmp(); const K = 'restaurant-key-11';
+  const { app, call } = await start({ dataDir: dir, singleKey: K, onlinePull: false });
+  const t = app.reg.tenants.get('default');
+  const order = (id, x = {}) => ({ externalId: id, source: 'web', type: 'takeaway', customer: { name: 'Test' }, lines: [{ itemId: 'karaage', qty: 1 }], ...x });
+  const seq = t.seq;
+  for (let i = 0; i < 5; i++) assert.equal((await t.onlineOrder(order('BAD', { lines: [{ itemId: 'karaage', qty: -1 }] }), 'website')).code, 422);
+  assert.equal(t.seq, seq, 'nothing logged for a refused order');
+  for (let i = 0; i < 60; i++) assert.equal((await t.onlineOrder(order('L' + i), 'shop', { limit: true })).code, 200);
+  assert.equal((await t.onlineOrder(order('L60'), 'shop', { limit: true })).code, 429);
+  assert.equal((await t.onlineOrder(order('L3'), 'shop', { limit: true })).body.duplicate, true, 'a repeat is still answered');
+  assert.equal((await t.onlineOrder(order('L60'), 'website')).code, 200, 'the website pull has no limit');
+  const codes = [];
+  for (let i = 0; i < 31; i++) codes.push((await call('/api/print-test', { key: K, method: 'POST', body: { target: 'receipt' } })).status);
+  assert.deepEqual([codes.filter((c) => c === 200).length, codes.at(-1)], [30, 429]);
 });
 
 test('server checks the PIN session for sensitive events (TF-01)', async () => {
@@ -560,6 +609,8 @@ test('daily stock mail: off without mail.json, sends once a day after the set ti
   r = await call('/api/stock/mail', { key: K, method: 'POST', body: { token: sam, send: true } });
   assert.equal(r.body.sent, true); assert.equal(got.length, 1);
   assert.match(Buffer.from(got[0].split('\n\n').slice(1).join('').replace(/\s/g, ''), 'base64').toString('utf8'), /Zalm: 1 kg/);
+  assert.equal((await call('/api/stock/mail', { key: K, method: 'POST', body: { token: sam, send: true } })).status, 429, 'not twice within a minute');
+  assert.equal(got.length, 1);
   // the daily timer: before 11:00 Brussels nothing, after it once
   const at = (iso) => () => Date.parse(iso);
   const { startStockMail, readMailConfig } = await import('../server/mail.js');
